@@ -115,6 +115,7 @@ export const MODEL_ENUM_INFO = {
   1020: { base: 'gemini-3.5-flash', tier: 'Low' },
   1021: { base: 'gemini-3.1-flash-image', tier: null },
   1036: { base: 'gemini-3.1-pro', tier: 'Low' },
+  1037: { base: 'gemini-3.1-pro', tier: 'High' },
   1050: { base: 'gemini-3.1-flash-lite', tier: null },
   1059: { base: 'gemini-3.1-flash', tier: null },
   1071: { base: 'gemini-3.6-flash', tier: 'High' },
@@ -136,21 +137,44 @@ export const MODEL_ENUM_INFO = {
   1417: { base: 'gemini-4-argon', tier: 'High' },
   1418: { base: 'gemini-4-argon', tier: 'Medium' },
   1419: { base: 'gemini-4-argon', tier: 'Low' },
+  1420: { base: 'gemini-4-carbon', tier: 'High' },
   1427: { base: 'gemini-4-carbon', tier: 'High' },
   1429: { base: 'gemini-4-carbon', tier: 'High' },
   1430: { base: 'gemini-4-carbon', tier: 'Medium' },
   1431: { base: 'gemini-4-carbon', tier: 'Low' },
+  1432: { base: 'gemini-4-hydrogen', tier: 'High' },
+  1433: { base: 'gemini-4-hydrogen', tier: 'Medium' },
+  1434: { base: 'gemini-4-hydrogen', tier: 'Low' },
   1437: { base: 'gemini-4-carbon', tier: 'Medium' },
+  1438: { base: 'gemini-4-carbon', tier: 'Low' },
+  1461: { base: 'gemini-4-hydrogen', tier: 'High' },
+  1462: { base: 'gemini-4-hydrogen', tier: 'Medium' },
+  1463: { base: 'gemini-4-hydrogen', tier: 'Low' },
+  1464: { base: 'gemini-4-hydrogen', tier: 'XHigh' },
+  1465: { base: 'gemini-4-neon', tier: 'Low' },
+  1466: { base: 'gemini-4-neon', tier: 'Medium' },
+  1467: { base: 'gemini-4-neon', tier: 'High' },
+  1468: { base: 'gemini-4-neon', tier: 'XHigh' },
   1525: { base: 'gemini-4-hydrogen', tier: 'High' },
   1526: { base: 'gemini-4-hydrogen', tier: 'Medium' },
+  1527: { base: 'gemini-4-hydrogen', tier: 'Low' },
   1528: { base: 'gemini-4-hydrogen', tier: 'XHigh' },
+  1529: { base: 'gemini-4-hydrogen-tiered', tier: 'Medium' },
   1530: { base: 'gemini-4-hydrogen-tiered', tier: 'High' },
+  1531: { base: 'gemini-4-hydrogen-tiered', tier: 'XHigh' },
   1532: { base: 'gemini-4-neon', tier: 'High' },
   1533: { base: 'gemini-4-neon', tier: 'Medium' },
+  1534: { base: 'gemini-4-neon', tier: 'Low' },
   1535: { base: 'gemini-4-neon', tier: 'XHigh' },
+  1536: { base: 'gemini-4-neon-tiered', tier: 'High' },
   1537: { base: 'gemini-pro-orchestrator', tier: 'Neon' },
+  1538: { base: 'claude-opus-5-5', tier: 'High' },
+  1539: { base: 'claude-sonnet-5-5', tier: 'High' },
   1667: { base: 'gemini-pro-orchestrator', tier: 'Carbon' },
-  1669: { base: 'gemini-flash-worker-agy', tier: 'Worker' }
+  1668: { base: 'gemini-pro-orchestrator', tier: 'Carbon' },
+  1669: { base: 'gemini-flash-worker-agy', tier: 'Worker' },
+  1670: { base: 'gemini-4-carbon', tier: 'High' },
+  1681: { base: 'gemini-pro-orchestrator', tier: 'Argon' }
 };
 
 function normalizeTierName(raw) {
@@ -384,9 +408,22 @@ export function detectSessionCacheAnomalies(
 }
 
 // --- Read-Only Language Server Context Limit Detection (Cached by mtime + disk snapshot) ---
+const CONTEXT_LIMIT_CACHE_SCHEMA_VERSION = 2;
+const SAME_MODEL_LIMIT_PREFIX =
+  '"CASCADE_USE_EXPERIMENT_CHECKPOINTER": "{\\n    \\"strategy\\": \\"CHECKPOINT_STRATEGY_SAME_MODEL\\",\\n    \\"max_token_limit\\"';
+
 let cachedContextConfig = null;
 let cachedBinaryMtime = 0;
 let cachedBinarySize = 0;
+
+function readJsonProfileLimit(buf, placeholderKey) {
+  const fullPrefix = Buffer.from(`"${placeholderKey}": {\n      ${SAME_MODEL_LIMIT_PREFIX}`, 'utf8');
+  const idx = buf.indexOf(fullPrefix);
+  if (idx === -1 || idx + fullPrefix.length + 12 > buf.length) return null;
+  const slot = buf.subarray(idx + fullPrefix.length, idx + fullPrefix.length + 12).toString('ascii');
+  const m = slot.match(/^:\s?\\"(\d{6,7})\\"$/);
+  return m ? Number(m[1]) : null;
+}
 
 export function findLanguageServerBinary() {
   if (process.platform === 'win32') {
@@ -440,6 +477,7 @@ export function getContextLimitConfig() {
     const diskCached = loadJsonState('context-limit-cache.json', null);
     if (
       diskCached &&
+      diskCached.schemaVersion === CONTEXT_LIMIT_CACHE_SCHEMA_VERSION &&
       diskCached.detected === true &&
       diskCached.binaryPath === binPath &&
       diskCached.binaryMtimeMs === mtimeRounded &&
@@ -461,6 +499,13 @@ export function getContextLimitConfig() {
       clampLimit = buf.readUInt32LE(idx1 + 6);
     }
 
+    // Static snapshotmendelfp Gemini 4 profile slots (v2.38+ defaults to 512K; <v2.38 M408 defaults to 256K)
+    const m465Limit = readJsonProfileLimit(buf, 'MODEL_PLACEHOLDER_M465');
+    const m420Limit = readJsonProfileLimit(buf, 'MODEL_PLACEHOLDER_M420');
+    const m408Limit = readJsonProfileLimit(buf, 'MODEL_PLACEHOLDER_M408');
+    const hasV238Profiles = m465Limit !== null || m420Limit !== null;
+    const primaryProfileLimit = m465Limit ?? m420Limit ?? m408Limit;
+
     // Pattern 3: (*overlayFeatureProvider).GetProto bypass check (eb 29)
     const p3Suffix = Buffer.from([
       0x48, 0x8b, 0x54, 0x24, 0x38, 0x4c, 0x8b, 0x42, 0x10,
@@ -468,8 +513,13 @@ export function getContextLimitConfig() {
     ]);
     const p3Bypassed = buf.indexOf(Buffer.concat([Buffer.from([0x84, 0xdb, 0xeb, 0x29]), p3Suffix])) !== -1;
 
-    // Pattern 4: (*snapshotFallbackFactory).NewProvider HasNoCCPAAccess bypass check
-    const p4NewBypass = Buffer.from([
+    // Pattern 4: (*snapshotFallbackFactory).NewProvider HasNoCCPAAccess bypass check (v2.38+, v2.36-2.37, <v2.36)
+    const p4V238Bypass = Buffer.from([
+      0x48, 0x8b, 0x50, 0x40, 0x48, 0x8b, 0x02, 0xff, 0xd0, 0x84, 0xc0,
+      0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+      0x48, 0x8b, 0x44, 0x24, 0x50, 0x48, 0x8b, 0x50, 0x48, 0x48, 0x8b, 0x0a
+    ]);
+    const p4V236Bypass = Buffer.from([
       0x48, 0x8b, 0x50, 0x38, 0x48, 0x8b, 0x02, 0xff, 0xd0, 0x84, 0xc0,
       0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
       0x48, 0x8b, 0x44, 0x24, 0x50, 0x48, 0x8b, 0x50, 0x40, 0x48, 0x8b, 0x0a
@@ -479,14 +529,24 @@ export function getContextLimitConfig() {
       0x90, 0x90,
       0x48, 0x8b, 0x54, 0x24, 0x40, 0x48, 0x8b, 0x72, 0x10
     ]);
-    const p4Bypassed = buf.indexOf(p4NewBypass) !== -1 || buf.indexOf(p4OldBypass) !== -1;
+    const p4Bypassed =
+      buf.indexOf(p4V238Bypass) !== -1 ||
+      buf.indexOf(p4V236Bypass) !== -1 ||
+      buf.indexOf(p4OldBypass) !== -1;
     const cloudOverrideBypassed = p3Bypassed && p4Bypassed;
-    const effectiveLimit = cloudOverrideBypassed ? clampLimit : Math.min(clampLimit, 256000);
+    const officialDefaultLimit = hasV238Profiles ? 512000 : 256000;
+    const configuredLimit = cloudOverrideBypassed
+      ? Math.max(clampLimit, primaryProfileLimit || 0)
+      : (primaryProfileLimit || clampLimit);
+    const effectiveLimit = cloudOverrideBypassed
+      ? configuredLimit
+      : Math.min(configuredLimit, officialDefaultLimit);
 
     cachedContextConfig = {
+      schemaVersion: CONTEXT_LIMIT_CACHE_SCHEMA_VERSION,
       detected: true,
       effectiveLimit,
-      configuredLimit: clampLimit,
+      configuredLimit,
       cloudOverrideBypassed,
       label: formatLimitLabel(effectiveLimit),
       binaryPath: binPath,
@@ -904,7 +964,7 @@ const SESSION_CACHE_MAX = 80;
 const SESSION_INFO_CACHE_MAX = 1500;
 const WINDOW_STATS_CACHE_MAX = 12;
 const ROLLUP_CACHE_FILENAME = 'session-rollup-cache-v1.json';
-const ROLLUP_SCHEMA_VERSION = 2;
+const ROLLUP_SCHEMA_VERSION = 3;
 
 const sessionCache = new Map();
 const sessionInfoCache = new Map();

@@ -28,15 +28,21 @@ FLASH_PREFIX = rb'"CASCADE_USE_EXPERIMENT_CHECKPOINTER": "{\n    \"strategy\": \
 ARGON_PREFIX = rb'"CASCADE_USE_EXPERIMENT_CHECKPOINTER": "{\n    \"strategy\": \"CHECKPOINT_STRATEGY_SAME_MODEL\",\n    \"max_token_limit\"'
 
 # Profile-anchored prefixes inside snapshotmendelfp.model_profiles:
-# - M124: Gemini 3.8 Flash (M317..M322 -> M124)
-# - M400: Claude Opus/Sonnet 5.5 base slot (M400..M405 -> M400)
-# - M408: Static Gemini 4 Argon / Carbon slots (M408..M431 -> M408)
-# Note: Cloud-pushed models not in snapshotmendelfp.models — including Gemini 4 Neon (M533),
-# Gemini 4 Hydrogen (Low/Medium/High/XHigh), Orchestrator (Carbon / Argon), and Gemini 4 Carbon (M427) —
-# bypass JSON slots and inherit the machine-code baseline in utils.GetCheckpointConfig (Pattern 1 & 2),
-# clamped safely at runtime by ClampCheckpointConfigForModelInfo to min(limit, MaxTokens - reserve).
+# - M322 (v2.38+) / M124 (<v2.38): Gemini 3.8 Flash (official default 256K)
+# - M400: Claude Opus/Sonnet 5.5 base slot (M400..M405, M538, M539 -> M400; official default 256K + claude-1m_840k)
+# - M420 (v2.38+): Gemini 4 Carbon (M420, M427, M437, M438, M670 -> M420; official default 512K)
+# - M429 (v2.38+): Legacy Gemini 4 Carbon (M429..M431 -> M429; official default 256K)
+# - M432: Gemini 4 Hydrogen & Worker (M432..M434, M525..M531, M669 -> M432; official default 512K)
+# - M465 (v2.38+): Gemini 4 Neon (M465..M468, M532..M536 -> M465; official default 512K)
+# - M537 (v2.38+): Orchestrator (Neon) (official default 512K)
+# - M667: Orchestrator (Carbon / Argon) (M667, M668, M681 -> M667; official default 512K)
+# - M736 / M737 (v2.38+): Experimental / Swarm Agent Profiles (official default 512K)
+# - M408 (<v2.38): Legacy Gemini 4 Argon / Carbon base slot
 M124_FLASH38_PREFIX = (
     b'"MODEL_PLACEHOLDER_M124": {\n      ' + ARGON_PREFIX
+)
+M322_FLASH38_PREFIX = (
+    b'"MODEL_PLACEHOLDER_M322": {\n      ' + ARGON_PREFIX
 )
 M400_CLAUDE_PREFIX = (
     b'"MODEL_PLACEHOLDER_M400": {\n      ' + ARGON_PREFIX
@@ -44,11 +50,43 @@ M400_CLAUDE_PREFIX = (
 M408_GEMINI4_PREFIX = (
     b'"MODEL_PLACEHOLDER_M408": {\n      ' + ARGON_PREFIX
 )
+M420_CARBON_PREFIX = (
+    b'"MODEL_PLACEHOLDER_M420": {\n      ' + ARGON_PREFIX
+)
+M429_CARBON_LEGACY_PREFIX = (
+    b'"MODEL_PLACEHOLDER_M429": {\n      ' + ARGON_PREFIX
+)
 M432_PREFIX = (
     b'"MODEL_PLACEHOLDER_M432": {\n      ' + ARGON_PREFIX
 )
+M465_NEON_PREFIX = (
+    b'"MODEL_PLACEHOLDER_M465": {\n      ' + ARGON_PREFIX
+)
+M537_ORCH_NEON_PREFIX = (
+    b'"MODEL_PLACEHOLDER_M537": {\n      ' + ARGON_PREFIX
+)
 M667_PREFIX = (
     b'"MODEL_PLACEHOLDER_M667": {\n      ' + ARGON_PREFIX
+)
+M736_PREFIX = (
+    b'"MODEL_PLACEHOLDER_M736": {\n      ' + ARGON_PREFIX
+)
+M737_PREFIX = (
+    b'"MODEL_PLACEHOLDER_M737": {\n      ' + ARGON_PREFIX
+)
+V238_DEFAULT_256K_PREFIXES: tuple[bytes, ...] = (
+    M322_FLASH38_PREFIX,
+    M400_CLAUDE_PREFIX,
+    M429_CARBON_LEGACY_PREFIX,
+)
+V238_DEFAULT_512K_PREFIXES: tuple[bytes, ...] = (
+    M420_CARBON_PREFIX,
+    M432_PREFIX,
+    M465_NEON_PREFIX,
+    M537_ORCH_NEON_PREFIX,
+    M667_PREFIX,
+    M736_PREFIX,
+    M737_PREFIX,
 )
 SLOT_BYTE_LEN = 12
 
@@ -137,14 +175,21 @@ X86_OVERLAY_P3_JMP = b"\xeb\x29"
 X86_OVERLAY_P3_SUFFIX = b"\x48\x8b\x54\x24\x38\x4c\x8b\x42\x10\x48\x8b\x42\x18\x49\x8b\x50\x38"
 
 # Pattern 4: (*snapshotFallbackFactory).NewProvider HasNoCCPAAccess check bypass
-# Legacy build: mov rdx, [rax+0x28]; mov rax, [rdx]; call rax; test al, al; je +0x57 (74 57 -> 90 90); mov rdx, [rsp+0x40]; mov rsi, [rdx+0x10]
-# Newer build:  mov rdx, [rax+0x38]; mov rax, [rdx]; call rax; test al, al; je +0x87 (0f 84 87 00 00 00 -> 6x 90); mov rax, [rsp+0x50]; mov rdx, [rax+0x40]; mov rcx, [rdx]
+# Legacy build (<2.36):  mov rdx, [rax+0x28]; mov rax, [rdx]; call rax; test al, al; je +0x57 (74 57 -> 90 90); mov rdx, [rsp+0x40]; mov rsi, [rdx+0x10]
+# Mid build (2.36-2.37): mov rdx, [rax+0x38]; mov rax, [rdx]; call rax; test al, al; je +0x87 (0f 84 87 00 00 00 -> 6x 90); mov rax, [rsp+0x50]; mov rdx, [rax+0x40]; mov rcx, [rdx]
+# Newer build (2.38+):   mov rdx, [rax+0x40]; mov rax, [rdx]; call rax; test al, al; je +0x87 (0f 84 87 00 00 00 -> 6x 90); mov rax, [rsp+0x50]; mov rdx, [rax+0x48]; mov rcx, [rdx]
 X86_FALLBACK_P4_PREFIX = b"\x48\x8b\x50\x28\x48\x8b\x02\xff\xd0\x84\xc0"
 X86_FALLBACK_P4_JE = b"\x74\x57"
 X86_FALLBACK_P4_NOP = b"\x90\x90"
 X86_FALLBACK_P4_SUFFIX = b"\x48\x8b\x54\x24\x40\x48\x8b\x72\x10"
 
 X86_FALLBACK_P4_VARIANTS: tuple[tuple[bytes, bytes, bytes, bytes], ...] = (
+    (
+        b"\x48\x8b\x50\x40\x48\x8b\x02\xff\xd0\x84\xc0",
+        b"\x0f\x84\x87\x00\x00\x00",
+        b"\x90\x90\x90\x90\x90\x90",
+        b"\x48\x8b\x44\x24\x50\x48\x8b\x50\x48\x48\x8b\x0a",
+    ),
     (
         b"\x48\x8b\x50\x38\x48\x8b\x02\xff\xd0\x84\xc0",
         b"\x0f\x84\x87\x00\x00\x00",
@@ -480,6 +525,40 @@ def _cleanup_stale_old_binaries(target_path: str) -> None:
             pass
 
 
+def _has_v238_profiles(data: bytes) -> bool:
+    """Return True when binary contains v2.38+ static Gemini 4 profiles (M465 / M420 / M322)."""
+    return (
+        data.find(M465_NEON_PREFIX) != -1
+        or data.find(M420_CARBON_PREFIX) != -1
+        or data.find(M322_FLASH38_PREFIX) != -1
+    )
+
+
+def _is_unpatched_official_binary(data: bytes) -> bool:
+    """Verify whether binary bytes match the unpatched official baseline for its build generation."""
+    f_val, _ = inspect_model_values(data, FLASH_PREFIX)
+    c_status, c_vals, _, unclamped = inspect_binary_clamp(data)
+    p3_f, p3_b, p4_f, p4_b = inspect_mendel_overlay_details(data)
+    any_bypassed = (p3_f and p3_b) or (p4_f and p4_b)
+    if f_val != "128K" or unclamped or any_bypassed or set(c_vals) not in ({256000}, set()) or c_status not in ("256K", "Not found"):
+        return False
+
+    if _has_v238_profiles(data):
+        for pref in V238_DEFAULT_256K_PREFIXES:
+            v, cnt = inspect_model_values(data, pref)
+            if cnt > 0 and v != "256K":
+                return False
+        for pref in V238_DEFAULT_512K_PREFIXES:
+            v, cnt = inspect_model_values(data, pref)
+            if cnt > 0 and v != "512K":
+                return False
+        return True
+
+    m408_val, m408_cnt = inspect_model_values(data, M408_GEMINI4_PREFIX)
+    a_val, _ = inspect_model_values(data, ARGON_PREFIX)
+    return (m408_val == "256K") if m408_cnt > 0 else (a_val == "256K")
+
+
 def check_status(target_path: str, backup_path: str) -> bool:
     """Inspect and report current token limit configuration, model thresholds, clamp status, and signature status."""
     _cleanup_stale_old_binaries(target_path)
@@ -503,17 +582,25 @@ def check_status(target_path: str, backup_path: str) -> bool:
         except Exception:
             backup_state = f"Yes ({backup_path})"
 
-    flash38_val, flash38_count = inspect_model_values(data, M124_FLASH38_PREFIX)
-    m408_val, m408_count = inspect_model_values(data, M408_GEMINI4_PREFIX)
+    m124_val, m124_count = inspect_model_values(data, M124_FLASH38_PREFIX)
+    m322_val, m322_count = inspect_model_values(data, M322_FLASH38_PREFIX)
     m400_val, m400_count = inspect_model_values(data, M400_CLAUDE_PREFIX)
+    m408_val, m408_count = inspect_model_values(data, M408_GEMINI4_PREFIX)
+    m420_val, m420_count = inspect_model_values(data, M420_CARBON_PREFIX)
+    m429_val, m429_count = inspect_model_values(data, M429_CARBON_LEGACY_PREFIX)
     m432_val, m432_count = inspect_model_values(data, M432_PREFIX)
+    m465_val, m465_count = inspect_model_values(data, M465_NEON_PREFIX)
+    m537_val, m537_count = inspect_model_values(data, M537_ORCH_NEON_PREFIX)
     m667_val, m667_count = inspect_model_values(data, M667_PREFIX)
+    m736_val, m736_count = inspect_model_values(data, M736_PREFIX)
+    m737_val, m737_count = inspect_model_values(data, M737_PREFIX)
     legacy_flash_val, legacy_flash_count = inspect_model_values(data, FLASH_PREFIX)
     argon_all_val, argon_all_count = inspect_model_values(data, ARGON_PREFIX)
     clamp_status, clamp_vals, clamp_arch, is_unclamped = inspect_binary_clamp(data)
     p3_found, p3_bypassed, p4_found, p4_bypassed = inspect_mendel_overlay_details(data)
     overlay_found = p3_found or p4_found
     overlay_bypassed = p3_found and p4_found and p3_bypassed and p4_bypassed
+    is_v238 = _has_v238_profiles(data)
 
     line_sep = "=" * 68
     print(line_sep)
@@ -524,39 +611,62 @@ def check_status(target_path: str, backup_path: str) -> bool:
     print(f"File size: {len(data):,} bytes")
     print(f"Backup exists: {backup_state}")
 
-    f38_disp = flash38_val if flash38_count > 0 else legacy_flash_val
-    m408_disp = m408_val if m408_count > 0 else argon_all_val
-    f38_trig = TRIGGER_THRESHOLDS.get(f38_disp.lower(), "custom threshold")
-    m408_trig = TRIGGER_THRESHOLDS.get(m408_disp.lower(), "custom threshold")
+    flash38_val = m322_val if m322_count > 0 else m124_val
+    flash38_count = m322_count if m322_count > 0 else m124_count
+    flash38_tag = "M322" if m322_count > 0 else "M124"
+    f38_trig = TRIGGER_THRESHOLDS.get(flash38_val.lower(), "custom threshold")
     dyn_trig = TRIGGER_THRESHOLDS.get(clamp_status.lower(), "min(clamp, model.MaxTokens - reserve)")
 
     print("\n1. Static JSON Model Profiles (snapshotmendelfp):")
     if flash38_count > 0:
-        print(f"  - Gemini 3.8 Flash (M124):              {flash38_val} ({flash38_count} slot)  -> trigger: {f38_trig}")
+        print(f"  - Gemini 3.8 Flash ({flash38_tag}):              {flash38_val} ({flash38_count} slot)  -> trigger: {f38_trig}")
+    if m465_count > 0:
+        t_m465 = TRIGGER_THRESHOLDS.get(m465_val.lower(), "custom threshold")
+        print(f"  - Gemini 4 Neon (M465 / M532..M536):    {m465_val} ({m465_count} slot)  -> trigger: {t_m465}")
+    if m420_count > 0:
+        t_m420 = TRIGGER_THRESHOLDS.get(m420_val.lower(), "custom threshold")
+        print(f"  - Gemini 4 Carbon (M420 / M427..M438):  {m420_val} ({m420_count} slot)  -> trigger: {t_m420}")
+    if m429_count > 0:
+        print(f"  - Gemini 4 Carbon Legacy (M429..M431):  {m429_val} ({m429_count} slot)")
     if m408_count > 0:
-        print(f"  - Gemini 4 Argon / Carbon (M408):       {m408_val} ({m408_count} slot)  -> trigger: {m408_trig}")
-    elif argon_all_count > 0:
-        print(f"  - Gemini 4 Same-Model Profiles:         {argon_all_val} ({argon_all_count} slots) -> trigger: {m408_trig}")
+        t_m408 = TRIGGER_THRESHOLDS.get(m408_val.lower(), "custom threshold")
+        print(f"  - Gemini 4 Argon / Carbon (M408):       {m408_val} ({m408_count} slot)  -> trigger: {t_m408}")
+    elif not is_v238 and argon_all_count > 0:
+        t_all = TRIGGER_THRESHOLDS.get(argon_all_val.lower(), "custom threshold")
+        print(f"  - Gemini 4 Same-Model Profiles:         {argon_all_val} ({argon_all_count} slots) -> trigger: {t_all}")
+    if m432_count > 0:
+        t_m432 = TRIGGER_THRESHOLDS.get(m432_val.lower(), "custom threshold")
+        print(f"  - Gemini 4 Hydrogen & Worker (M432):    {m432_val} ({m432_count} slot)  -> trigger: {t_m432}")
+    if m537_count > 0:
+        print(f"  - Orchestrator Neon (M537):             {m537_val} ({m537_count} slot)")
+    if m667_count > 0:
+        print(f"  - Orchestrator Carbon/Argon (M667):     {m667_val} ({m667_count} slot)")
     if m400_count > 0:
         print(f"  - Claude Opus / Sonnet 5.5 (M400):      {m400_val} (+ claude-1m_840k variant)")
-    if m432_count > 0:
-        print(f"  - Model Profile (M432):                 {m432_val} ({m432_count} slot)")
-    if m667_count > 0:
-        print(f"  - Model Profile (M667):                 {m667_val} ({m667_count} slot)")
+    if m736_count > 0 or m737_count > 0:
+        print(f"  - Agent Profiles (M736 / M737):         {m736_val} / {m737_val} ({m736_count + m737_count} slots)")
     if legacy_flash_count > 0:
         print(f"  - Legacy Gemini 2.5 Flash/Pro:          {legacy_flash_val} ({legacy_flash_count} slots)")
 
-    print("\n2. Dynamic Cloud Models & Modes (utils.GetCheckpointConfig Baseline):")
+    print("\n2. Dynamic Cloud Models & Fallback Baseline (utils.GetCheckpointConfig):")
     if clamp_arch == "x86_64":
-        overlay_note = (
-            f"{clamp_status} -> trigger: {dyn_trig}"
-            if overlay_bypassed
-            else "Cloud Mendel Active [WARNING: Cloud MendelStateCache may override to 256K!]"
-        )
-        print(f"  - Gemini 4 Neon (M533 / Low..XHigh):      {overlay_note}")
-        print(f"  - Gemini 4 Hydrogen (Low/Med/High/XHigh): {overlay_note}")
-        print(f"  - Orchestrator (Carbon / Argon):          {overlay_note}")
-        print(f"  - Gemini 4 Carbon (New M427):             {overlay_note}")
+        if is_v238:
+            if overlay_bypassed:
+                print(f"  - Unmapped Dynamic Models Fallback:       {clamp_status} -> trigger: {dyn_trig}")
+                print("  - Cloud Mendel Override:                  Bypassed (Static snapshotmendelfp + Pattern 1 authoritative)")
+            else:
+                print(f"  - Unmapped Dynamic Models Fallback:       {clamp_status} (Official baseline)")
+                print("  - Cloud Mendel Live Sync:                 Active [Notice: Cloud MendelStateCache controls runtime limits unless bypassed]")
+        else:
+            overlay_note = (
+                f"{clamp_status} -> trigger: {dyn_trig}"
+                if overlay_bypassed
+                else "Cloud Mendel Active [WARNING: Cloud MendelStateCache may override to 256K!]"
+            )
+            print(f"  - Gemini 4 Neon (M533 / Low..XHigh):      {overlay_note}")
+            print(f"  - Gemini 4 Hydrogen (Low/Med/High/XHigh): {overlay_note}")
+            print(f"  - Orchestrator (Carbon / Argon):          {overlay_note}")
+            print(f"  - Gemini 4 Carbon (New M427):             {overlay_note}")
     else:
         print(f"  - Dynamic Models Fallback:                {clamp_status}")
 
@@ -567,8 +677,8 @@ def check_status(target_path: str, backup_path: str) -> bool:
             unclamp_tag = " [cmovb clamp bypassed; ClampCheckpointConfigForModelInfo safe-guards window]" if is_unclamped else ""
             print(f"  - x86_64 Clamp: {clamp_status} ({len(clamp_vals)} locations patched){unclamp_tag}")
         elif clamp_status.upper() == "256K":
-            if f38_disp.upper() in elevated_labels or m408_disp.upper() in elevated_labels:
-                print("  - x86_64 Clamp: 256K [WARNING: Hard ceiling clamp active at 256K; will truncate models configured for >256K!]")
+            if legacy_flash_val.upper() in elevated_labels or (not is_v238 and m408_val.upper() in elevated_labels):
+                print("  - x86_64 Clamp: 256K [WARNING: Hard ceiling clamp active at 256K; will truncate SINGLE_PROMPT / unmapped models >256K!]")
             else:
                 print("  - x86_64 Clamp: 256K (Official default baseline)")
         else:
@@ -581,7 +691,7 @@ def check_status(target_path: str, backup_path: str) -> bool:
             elif p3_found and p3_bypassed and not p4_bypassed:
                 print("  - Cloud Mendel Override: Partial (P3 bypassed, P4 still active) [WARNING: Authenticated sessions may still be overridden!]")
             else:
-                print("  - Cloud Mendel Override: Active [WARNING: Cloud MendelStateCache will override local limits to 256K!]")
+                print("  - Cloud Mendel Override: Active (Official unpatched Cloud MendelStateCache mode)")
     else:
         print(f"  - Status: {clamp_status}")
 
@@ -634,9 +744,7 @@ def set_token_limit(
             with open(backup_path, "rb") as bfp:
                 bdata = bfp.read()
             if not _is_backup_compatible(data, bdata):
-                _, cur_clamp_vals, _, cur_unclamped = inspect_binary_clamp(data)
-                _, cur_bypassed = inspect_mendel_overlay(data)
-                if not cur_unclamped and not cur_bypassed and set(cur_clamp_vals) in ({256000}, set()):
+                if _is_unpatched_official_binary(data):
                     print(f"Refreshing stale backup to match updated language_server build: {backup_path} ...")
                     need_backup = True
                 else:
@@ -655,27 +763,57 @@ def set_token_limit(
     updated_data = data
     summary_messages: list[str] = []
 
-    # 2. Update targeted JSON slots
+    # 2. Update targeted JSON slots (compatible with both v2.38+ and <v2.38 snapshotmendelfp layouts)
     if model_target == "all":
         updated_data, c_flash_leg = replace_model_limit(updated_data, FLASH_PREFIX, new_val_bytes)
         updated_data, c_same = replace_model_limit(updated_data, ARGON_PREFIX, new_val_bytes)
         summary_messages.append(
-            f"All Static JSON Profiles (Flash 3.8 M124, Argon/Carbon M408, Claude M400, Legacy 2.5): "
+            f"All Static JSON Profiles (Flash 3.8, Neon, Carbon, Hydrogen, Orchestrator, Claude 5.5, Legacy 2.5): "
             f"updated {c_flash_leg + c_same} slots to {display_lbl}"
         )
     elif model_target == "flash":
+        updated_data, c_m322 = replace_model_limit(updated_data, M322_FLASH38_PREFIX, new_val_bytes)
         updated_data, c_m124 = replace_model_limit(updated_data, M124_FLASH38_PREFIX, new_val_bytes)
         updated_data, c_leg = replace_model_limit(updated_data, FLASH_PREFIX, new_val_bytes)
         summary_messages.append(
-            f"Gemini 3.8 Flash (M124) & Legacy Flash: updated {c_m124 + c_leg} JSON slots to {display_lbl} ({TRIGGER_THRESHOLDS[limit_key]})"
+            f"Gemini 3.8 Flash & Legacy Flash: updated {c_m322 + c_m124 + c_leg} JSON slots to {display_lbl} ({TRIGGER_THRESHOLDS[limit_key]})"
         )
-    elif model_target in ("argon", "carbon"):
+    elif model_target == "neon":
+        updated_data, c_m465 = replace_model_limit(updated_data, M465_NEON_PREFIX, new_val_bytes)
+        if c_m465 > 0:
+            summary_messages.append(
+                f"Gemini 4 Neon (M465 JSON): updated {c_m465} slot(s) to {display_lbl} ({TRIGGER_THRESHOLDS[limit_key]})"
+            )
+    elif model_target == "hydrogen":
+        updated_data, c_m432 = replace_model_limit(updated_data, M432_PREFIX, new_val_bytes)
+        if c_m432 > 0:
+            summary_messages.append(
+                f"Gemini 4 Hydrogen (M432 JSON): updated {c_m432} slot(s) to {display_lbl} ({TRIGGER_THRESHOLDS[limit_key]})"
+            )
+    elif model_target == "carbon":
+        updated_data, c_m420 = replace_model_limit(updated_data, M420_CARBON_PREFIX, new_val_bytes)
+        updated_data, c_m429 = replace_model_limit(updated_data, M429_CARBON_LEGACY_PREFIX, new_val_bytes)
         updated_data, c_m408 = replace_model_limit(updated_data, M408_GEMINI4_PREFIX, new_val_bytes)
-        if c_m408 == 0:
-            updated_data, c_m408 = replace_model_limit(updated_data, ARGON_PREFIX, new_val_bytes)
-        summary_messages.append(
-            f"Gemini 4 Argon / Carbon (M408 JSON): updated {c_m408} slot(s) to {display_lbl} ({TRIGGER_THRESHOLDS[limit_key]})"
-        )
+        total_c = c_m420 + c_m429 + c_m408
+        if total_c > 0:
+            summary_messages.append(
+                f"Gemini 4 Carbon (M420 / M429 / M408 JSON): updated {total_c} slot(s) to {display_lbl} ({TRIGGER_THRESHOLDS[limit_key]})"
+            )
+    elif model_target == "argon":
+        updated_data, c_m408 = replace_model_limit(updated_data, M408_GEMINI4_PREFIX, new_val_bytes)
+        updated_data, c_m429 = replace_model_limit(updated_data, M429_CARBON_LEGACY_PREFIX, new_val_bytes)
+        total_a = c_m408 + c_m429
+        if total_a > 0:
+            summary_messages.append(
+                f"Gemini 4 Argon (M408 / M429 JSON): updated {total_a} slot(s) to {display_lbl} ({TRIGGER_THRESHOLDS[limit_key]})"
+            )
+    elif model_target == "orchestrator":
+        updated_data, c_m537 = replace_model_limit(updated_data, M537_ORCH_NEON_PREFIX, new_val_bytes)
+        updated_data, c_m667 = replace_model_limit(updated_data, M667_PREFIX, new_val_bytes)
+        if c_m537 + c_m667 > 0:
+            summary_messages.append(
+                f"Orchestrator (M537 / M667 JSON): updated {c_m537 + c_m667} slot(s) to {display_lbl} ({TRIGGER_THRESHOLDS[limit_key]})"
+            )
 
     # 3. Determine safe Machine-Code Clamp & Dynamic Model Baseline (Pattern 1..4)
     # Cloud-pushed models (Neon, Hydrogen, Orchestrator, Carbon M427) rely directly on Pattern 1.
@@ -767,7 +905,7 @@ def _atomic_write_binary(target_path: str, data: bytes) -> None:
 
 
 def restore_official_defaults(target_path: str, backup_path: str) -> None:
-    """Restore official default baseline (Legacy Flash 128K, Same-Model 256K, Clamp 256K) from build-matched backup or in-place."""
+    """Restore official default baseline from build-matched backup or safe in-place build-aware defaults."""
     _cleanup_stale_old_binaries(target_path)
     if not os.path.exists(target_path):
         print(f"Error: Target file not found: {target_path}")
@@ -780,14 +918,7 @@ def restore_official_defaults(target_path: str, backup_path: str) -> None:
         with open(backup_path, "rb") as fp:
             bdata = fp.read()
         if _is_backup_compatible(cur_d, bdata):
-            f_val, _ = inspect_model_values(bdata, FLASH_PREFIX)
-            a_val, _ = inspect_model_values(bdata, ARGON_PREFIX)
-            m408_val, m408_cnt = inspect_model_values(bdata, M408_GEMINI4_PREFIX)
-            c_status, _, _, b_unclamped = inspect_binary_clamp(bdata)
-            p3_f, p3_b, p4_f, p4_b = inspect_mendel_overlay_details(bdata)
-            any_bypassed = (p3_f and p3_b) or (p4_f and p4_b)
-            argon_ok = (m408_val == "256K") if m408_cnt > 0 else (a_val == "256K")
-            if f_val == "128K" and argon_ok and c_status == "256K" and not b_unclamped and not any_bypassed:
+            if _is_unpatched_official_binary(bdata):
                 print(f"Restoring clean binary from build-matched official backup: {backup_path} -> {target_path} ...")
                 _atomic_write_binary(target_path, bdata)
                 if IS_MACOS:
@@ -798,7 +929,7 @@ def restore_official_defaults(target_path: str, backup_path: str) -> None:
                     except Exception:
                         print("Re-applying ad-hoc signature ...")
                         subprocess.call(["codesign", "-f", "-s", "-", target_path])
-                print("Successfully restored official baseline: Legacy Flash 128K, Gemini 3.8/4 & Dynamic Models 256K, Cloud Mendel Active.")
+                print("Successfully restored official baseline from backup (Cloud Mendel Active).")
                 print("Please restart the Antigravity application.")
                 return
         else:
@@ -806,7 +937,13 @@ def restore_official_defaults(target_path: str, backup_path: str) -> None:
 
     # Safe in-place restore on current binary build
     restored, _ = replace_model_limit(cur_d, FLASH_PREFIX, SUPPORTED_LIMITS["128k"])
-    restored, _ = replace_model_limit(restored, ARGON_PREFIX, SUPPORTED_LIMITS["256k"])
+    if _has_v238_profiles(restored):
+        for pref in V238_DEFAULT_256K_PREFIXES:
+            restored, _ = replace_model_limit(restored, pref, SUPPORTED_LIMITS["256k"])
+        for pref in V238_DEFAULT_512K_PREFIXES:
+            restored, _ = replace_model_limit(restored, pref, SUPPORTED_LIMITS["512k"])
+    else:
+        restored, _ = replace_model_limit(restored, ARGON_PREFIX, SUPPORTED_LIMITS["256k"])
     restored, _, _ = replace_binary_clamp(restored, "256k", restore_overlay=True)
     if len(restored) != len(cur_d):
         print("Error: Restored binary size mismatch. Aborting for safety!")
@@ -814,7 +951,10 @@ def restore_official_defaults(target_path: str, backup_path: str) -> None:
     _atomic_write_binary(target_path, restored)
     if IS_MACOS:
         subprocess.call(["codesign", "-f", "-s", "-", target_path])
-    print("Successfully restored official baseline in-place: Legacy Flash 128K, Gemini 3.8/4 & Dynamic Models 256K, Cloud Mendel Active.")
+    if _has_v238_profiles(restored):
+        print("Successfully restored official v2.38+ baseline in-place: Legacy Flash 128K, Flash 3.8 / Claude 256K, Gemini 4 / Orchestrator 512K, Cloud Mendel Active.")
+    else:
+        print("Successfully restored official baseline in-place: Legacy Flash 128K, Gemini 3.8/4 & Dynamic Models 256K, Cloud Mendel Active.")
     print("Please restart the Antigravity application.")
 
 
@@ -837,7 +977,8 @@ def main() -> None:
         default="all",
         help=(
             "Model scope to apply the limit: 'all' (default, updates all static & dynamic models), "
-            "'flash' (Gemini 3.8 Flash M124), 'argon' (M408), or 'carbon'/'hydrogen'/'neon'/'orchestrator'"
+            "'flash' (M322/M124), 'neon' (M465), 'hydrogen' (M432), 'carbon' (M420/M429), "
+            "'argon' (M408/M429), or 'orchestrator' (M537/M667)"
         ),
     )
     parser.add_argument(

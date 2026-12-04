@@ -186,7 +186,7 @@ python scripts/analyze_compact.py --session <conversation-id>
 ```
 
 ### 5.4 语言服务上下文窗口配置 (`manage_token_limit.py`)
-支持检查或配置 `language_server` 运行时上下文上限（`128K` / `256K` / `320K` / `384K` / `512K` / `768K` / `1M (840K)`），覆盖静态 JSON 槽位（`Flash 3.8 M124`、`Argon/Carbon M408`、`Claude 5.5 M400`）及云端动态模型基线（`Gemini 4 Neon M533`、`Gemini 4 Hydrogen`、`Orchestrator`、`Carbon M427`）：
+支持检查或配置 `language_server` 运行时上下文上限（`128K` / `256K` / `320K` / `384K` / `512K` / `768K` / `1M (840K)`），覆盖 `snapshotmendelfp` 静态 JSON 槽位（`Flash 3.8 M322/M124`、`Neon M465`、`Carbon M420/M429`、`Hydrogen M432`、`Orchestrator M537/M667`、`Claude 5.5 M400`）及动态模型回退基线：
 
 ```bash
 # 1. 查看当前静态槽位、动态云端基线、机器码钳制与 Cloud Mendel 状态
