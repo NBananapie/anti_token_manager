@@ -32,9 +32,9 @@ FALLBACK_GEMINI_PRICING: dict[str, dict[str, Any]] = {
     },
     "gemini-4-carbon": {
         "name": "Gemini 4 Carbon (High)",
-        "input": 2.00,
-        "cache_read": 0.10,
-        "output": 10.00,
+        "input": 4.00,
+        "cache_read": 0.20,
+        "output": 20.00,
     },
     "gemini-4-argon": {
         "name": "Gemini 4 Argon (High)",
@@ -56,9 +56,9 @@ FALLBACK_GEMINI_PRICING: dict[str, dict[str, Any]] = {
     },
     "gemini-pro-orchestrator": {
         "name": "Orchestrator (Carbon)",
-        "input": 2.00,
-        "cache_read": 0.10,
-        "output": 10.00,
+        "input": 4.00,
+        "cache_read": 0.20,
+        "output": 20.00,
     },
     "gemini-pro-orchestrator-argon": {
         "name": "Orchestrator (Argon)",
@@ -524,16 +524,32 @@ def get_model_display_name(model_name: str | None) -> str:
     return pricing.get(key, FALLBACK_GEMINI_PRICING[DEFAULT_MODEL_KEY])["name"]
 
 
+# Gemini 4 Carbon transitioned from $2/$0.10/$10 to $4/$0.20/$20 on 2026-12-01 UTC
+CARBON_DEC_2026_EFFECTIVE_MS = 1796083200000
+CARBON_LEGACY_RATES = {
+    "input": 2.00,
+    "cache_read": 0.10,
+    "output": 10.00,
+}
+
+
 def compute_step_cost(
     inp_tokens: int,
     cache_tokens: int,
     out_tokens: int,
     model_name: str | None,
+    timestamp_ms: int | float | None = None,
 ) -> tuple[float, float, float, float]:
     """Calculate (cost_input, cost_cache, cost_output, cost_total) in USD."""
     key = map_model_name_to_key(model_name)
     pricing = load_pricing()
     p = pricing.get(key, FALLBACK_GEMINI_PRICING[DEFAULT_MODEL_KEY])
+    if (
+        timestamp_ms is not None
+        and timestamp_ms < CARBON_DEC_2026_EFFECTIVE_MS
+        and key in ("gemini-4-carbon", "gemini-pro-orchestrator")
+    ):
+        p = {**p, **CARBON_LEGACY_RATES}
     c_in = (inp_tokens / 1_000_000) * p["input"]
     c_ca = (cache_tokens / 1_000_000) * p["cache_read"]
     c_out = (out_tokens / 1_000_000) * p["output"]

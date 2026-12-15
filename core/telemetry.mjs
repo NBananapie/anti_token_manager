@@ -31,10 +31,10 @@ export const ANNOTATIONS_DIR = path.join(BASE_DIR, 'annotations');
 export const FALLBACK_PRICING = {
   'gemini-3.8-flash': { input: 0.75, cache_read: 0.075, output: 3.75 },
   'gemini-4-neon': { input: 3.0, cache_read: 0.15, output: 15.0 },
-  'gemini-4-carbon': { input: 2.0, cache_read: 0.1, output: 10.0 },
+  'gemini-4-carbon': { input: 4.0, cache_read: 0.2, output: 20.0 },
   'gemini-4-argon': { input: 2.0, cache_read: 0.1, output: 10.0 },
   'gemini-4-hydrogen': { input: 1.5, cache_read: 0.075, output: 7.5 },
-  'gemini-pro-orchestrator': { input: 2.0, cache_read: 0.1, output: 10.0 },
+  'gemini-pro-orchestrator': { input: 4.0, cache_read: 0.2, output: 20.0 },
   'gemini-pro-orchestrator-argon': { input: 2.0, cache_read: 0.1, output: 10.0 },
   'gemini-pro-orchestrator-neon': { input: 3.0, cache_read: 0.15, output: 15.0 },
   'gemini-3.5-flash-lite': { input: 0.3, cache_read: 0.03, output: 2.5 },
@@ -265,9 +265,26 @@ export function mapModelToPricingKey(modelName) {
   return 'gemini-3.8-flash';
 }
 
-export function computeTurnCostDetails(modelName, inputTokens, cacheReadTokens, outputTokens) {
+// Gemini 4 Carbon transitioned from $2/$0.10/$10 to $4/$0.20/$20 on 2026-12-01 UTC
+const CARBON_DEC_2026_EFFECTIVE_MS = Date.parse('2026-12-01T00:00:00Z');
+const CARBON_LEGACY_PRICING = { input: 2.0, cache_read: 0.1, output: 10.0 };
+
+export function getEffectiveTurnPricing(modelName, timestampMs = null) {
   const key = mapModelToPricingKey(modelName);
   const p = PRICING_TABLE[key] || FALLBACK_PRICING['gemini-3.8-flash'];
+  if (
+    typeof timestampMs === 'number' &&
+    Number.isFinite(timestampMs) &&
+    timestampMs < CARBON_DEC_2026_EFFECTIVE_MS &&
+    (key === 'gemini-4-carbon' || key === 'gemini-pro-orchestrator')
+  ) {
+    return { ...p, ...CARBON_LEGACY_PRICING };
+  }
+  return p;
+}
+
+export function computeTurnCostDetails(modelName, inputTokens, cacheReadTokens, outputTokens, timestampMs = null) {
+  const p = getEffectiveTurnPricing(modelName, timestampMs);
   const cIn = ((inputTokens || 0) / 1e6) * p.input;
   const cCache = ((cacheReadTokens || 0) / 1e6) * p.cache_read;
   const cOut = ((outputTokens || 0) / 1e6) * p.output;
@@ -360,8 +377,7 @@ export function detectSessionCacheAnomalies(
         }
 
         if (kind) {
-          const pKey = mapModelToPricingKey(g.model);
-          const pricing = PRICING_TABLE[pKey] || FALLBACK_PRICING['gemini-3.8-flash'];
+          const pricing = getEffectiveTurnPricing(g.model, g.timestampMs);
           const expectedCachedTokens = Math.max(0, Math.min(prev.total, curTotal) - curCache);
           const extraCost = (expectedCachedTokens / 1e6) * Math.max(0, pricing.input - pricing.cache_read);
           const roundedExtra = Number(extraCost.toFixed(6));
@@ -964,7 +980,7 @@ const SESSION_CACHE_MAX = 80;
 const SESSION_INFO_CACHE_MAX = 1500;
 const WINDOW_STATS_CACHE_MAX = 12;
 const ROLLUP_CACHE_FILENAME = 'session-rollup-cache-v1.json';
-const ROLLUP_SCHEMA_VERSION = 3;
+const ROLLUP_SCHEMA_VERSION = 4;
 
 const sessionCache = new Map();
 const sessionInfoCache = new Map();
@@ -1350,7 +1366,8 @@ export function getSessionModelStats(conversationId, cacheFullDetail = true) {
         resolvedModel,
         parsed.inputTokens,
         parsed.cacheReadTokens,
-        parsed.outputTokens
+        parsed.outputTokens,
+        timestampMs
       );
 
       const item = {
@@ -1423,7 +1440,8 @@ export function getSessionModelStats(conversationId, cacheFullDetail = true) {
         psModel,
         ps.inputTokens,
         ps.cacheReadTokens,
-        ps.outputTokens
+        ps.outputTokens,
+        tsMs
       );
 
       const item = {
@@ -1503,7 +1521,7 @@ export function getSessionModelStats(conversationId, cacheFullDetail = true) {
       let cpCostUsd = 0;
       let cpSavingsUsd = 0;
       if (cpHasTokens) {
-        const cDet = computeTurnCostDetails(cpModel, cpIn, cpCache, cpOut);
+        const cDet = computeTurnCostDetails(cpModel, cpIn, cpCache, cpOut, tsMs);
         cpCostUsd = cDet.costUsd;
         cpSavingsUsd = cDet.cacheSavingsUsd;
         billedCheckpointCount += 1;

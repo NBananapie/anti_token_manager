@@ -13,9 +13,9 @@
   },
   "gemini-4-carbon": {
     "name": "Gemini 4 Carbon (High)",
-    "input": 2.0,
-    "cache_read": 0.1,
-    "output": 10.0
+    "input": 4.0,
+    "cache_read": 0.2,
+    "output": 20.0
   },
   "gemini-4-argon": {
     "name": "Gemini 4 Argon (High)",
@@ -37,9 +37,9 @@
   },
   "gemini-pro-orchestrator": {
     "name": "Orchestrator (Carbon)",
-    "input": 2.0,
-    "cache_read": 0.1,
-    "output": 10.0
+    "input": 4.0,
+    "cache_read": 0.2,
+    "output": 20.0
   },
   "gemini-pro-orchestrator-argon": {
     "name": "Orchestrator (Argon)",
