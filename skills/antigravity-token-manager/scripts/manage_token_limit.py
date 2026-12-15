@@ -178,12 +178,19 @@ X86_OVERLAY_P3_SUFFIX = b"\x48\x8b\x54\x24\x38\x4c\x8b\x42\x10\x48\x8b\x42\x18\x
 # Legacy build (<2.36):  mov rdx, [rax+0x28]; mov rax, [rdx]; call rax; test al, al; je +0x57 (74 57 -> 90 90); mov rdx, [rsp+0x40]; mov rsi, [rdx+0x10]
 # Mid build (2.36-2.37): mov rdx, [rax+0x38]; mov rax, [rdx]; call rax; test al, al; je +0x87 (0f 84 87 00 00 00 -> 6x 90); mov rax, [rsp+0x50]; mov rdx, [rax+0x40]; mov rcx, [rdx]
 # Newer build (2.38+):   mov rdx, [rax+0x40]; mov rax, [rdx]; call rax; test al, al; je +0x87 (0f 84 87 00 00 00 -> 6x 90); mov rax, [rsp+0x50]; mov rdx, [rax+0x48]; mov rcx, [rdx]
+# Newer build (2.40+):   mov rdx, [rdx+0x40]; mov rsi, [rdx]; call rsi; test al, al; je +0x87 (0f 84 87 00 00 00 -> 6x 90); mov rax, [rsp+0x60]; mov rdx, [rax+0x48]; mov rcx, [rdx]
 X86_FALLBACK_P4_PREFIX = b"\x48\x8b\x50\x28\x48\x8b\x02\xff\xd0\x84\xc0"
 X86_FALLBACK_P4_JE = b"\x74\x57"
 X86_FALLBACK_P4_NOP = b"\x90\x90"
 X86_FALLBACK_P4_SUFFIX = b"\x48\x8b\x54\x24\x40\x48\x8b\x72\x10"
 
 X86_FALLBACK_P4_VARIANTS: tuple[tuple[bytes, bytes, bytes, bytes], ...] = (
+    (
+        b"\x48\x8b\x52\x40\x48\x8b\x32\xff\xd6\x84\xc0",
+        b"\x0f\x84\x87\x00\x00\x00",
+        b"\x90\x90\x90\x90\x90\x90",
+        b"\x48\x8b\x44\x24\x60\x48\x8b\x50\x48\x48\x8b\x0a",
+    ),
     (
         b"\x48\x8b\x50\x40\x48\x8b\x02\xff\xd0\x84\xc0",
         b"\x0f\x84\x87\x00\x00\x00",
