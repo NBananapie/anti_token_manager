@@ -1004,21 +1004,22 @@ def main() -> None:
         help="Inspect current token limits, model thresholds, clamp status, and code signature",
     )
     parser.add_argument("--target", default=default_target, help=f"Target binary path (default: {default_target})")
-    parser.add_argument("--backup", default=default_backup, help=f"Backup file path (default: {default_backup})")
+    parser.add_argument("--backup", default=None, help=f"Backup file path (default: <target>.backup_128k, e.g. {default_backup})")
 
     args = parser.parse_args()
+    backup_path = args.backup if args.backup else f"{args.target}.backup_128k"
 
     if args.limit:
-        set_token_limit(args.target, args.backup, limit=args.limit, model=args.model)
+        set_token_limit(args.target, backup_path, limit=args.limit, model=args.model)
     elif args.patch:
-        set_token_limit(args.target, args.backup, limit="256k", model="flash")
+        set_token_limit(args.target, backup_path, limit="256k", model="flash")
     elif args.restore:
-        restore_official_defaults(args.target, args.backup)
+        restore_official_defaults(args.target, backup_path)
     elif args.status:
-        check_status(args.target, args.backup)
+        check_status(args.target, backup_path)
     else:
         # Default action: check status
-        check_status(args.target, args.backup)
+        check_status(args.target, backup_path)
 
 
 if __name__ == "__main__":

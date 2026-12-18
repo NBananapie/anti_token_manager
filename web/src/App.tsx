@@ -10,6 +10,7 @@ import {
   ChevronUp,
   ArrowUpDown,
   Bot,
+  GitBranch,
   MessageSquare,
   Compass,
   Coins,
@@ -29,6 +30,7 @@ import {
   QuotaSnapshot,
   SessionDetail,
   SessionItem,
+  SessionKind,
   TimeRange,
   applyColorSchemeMeta,
   formatCompactTokens,
@@ -110,6 +112,7 @@ export default function App() {
   );
   const [compactTab, setCompactTab] = useState<CompactTab>('live');
   const [showGuardSettings, setShowGuardSettings] = useState<boolean>(false);
+  const [focusLimitSeq, setFocusLimitSeq] = useState<number>(0);
   const [hostWorkspaceUris, setHostWorkspaceUris] = useState<string[]>([]);
   const [selectedWorkspace, setSelectedWorkspace] = useState<string | null>(null);
   const canJumpConv = canJumpHostConversation();
@@ -142,6 +145,8 @@ export default function App() {
   const [search, setSearch] = useState('');
   const [selectedModel, setSelectedModel] = useState<string>('ALL');
   const [selectedType, setSelectedType] = useState<string>('ALL');
+  const [groupByParent, setGroupByParent] = useState<boolean>(true);
+  const [expandedParents, setExpandedParents] = useState<Record<string, boolean>>({});
   const [modelSortBy, setModelSortBy] = useState<ModelSortBy>('calls');
   const [showAllModels, setShowAllModels] = useState(false);
   const [hoveredModel, setHoveredModel] = useState<string | null>(null);
@@ -150,10 +155,11 @@ export default function App() {
     dir: 'desc'
   });
 
-  // Independent Session Detail Page route state
+  // Independent Session Detail Page route state + LRU cache for instant 0ms re-open
   const [activeSessionId, setActiveSessionId] = useState<string | null>(() => parseSessionIdFromHash());
   const [sessionDetail, setSessionDetail] = useState<SessionDetail | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
+  const detailCacheRef = useRef<Map<string, { version: number | null; detail: SessionDetail }>>(new Map());
 
   const activeSessionIdRef = useRef<string | null>(activeSessionId);
   const hostConvRef = useRef<string | null>(hostConversationId);
@@ -182,6 +188,7 @@ export default function App() {
     workspace: selectedWorkspace
   });
   const savedScrollYRef = useRef<number>(0);
+  const sessionHistoryRef = useRef<string[]>([]);
 
   useEffect(() => {
     activeSessionIdRef.current = activeSessionId;
@@ -281,6 +288,7 @@ export default function App() {
       const id = parseSessionIdFromHash();
       setActiveSessionId(id);
       if (!id) {
+        sessionHistoryRef.current = [];
         setTimeout(() => window.scrollTo({ top: savedScrollYRef.current, behavior: 'instant' as ScrollBehavior }), 0);
       }
     };
@@ -289,23 +297,79 @@ export default function App() {
   }, []);
 
   const openSession = useCallback((id: string) => {
-    if (!activeSessionIdRef.current) {
+    const curId = activeSessionIdRef.current;
+    if (!curId) {
       savedScrollYRef.current = window.scrollY;
+      sessionHistoryRef.current = [];
+    } else if (curId !== id) {
+      const stack = sessionHistoryRef.current;
+      if (stack.length > 0 && stack[stack.length - 1] === id) {
+        stack.pop();
+      } else {
+        stack.push(curId);
+      }
+    }
+    const cached = detailCacheRef.current.get(id);
+    if (cached) {
+      setSessionDetail(cached.detail);
+      setDetailLoading(false);
+    } else if (curId !== id) {
+      setSessionDetail(null);
     }
     const targetHash = `#/session/${encodeURIComponent(id)}`;
     if (window.location.hash !== targetHash) {
       window.location.hash = targetHash;
     }
     setActiveSessionId(id);
+    window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
   }, []);
 
   const backToOverview = useCallback(() => {
+    sessionHistoryRef.current = [];
     if (window.location.hash) {
       history.pushState(null, '', window.location.pathname + window.location.search);
     }
     setActiveSessionId(null);
     setSessionDetail(null);
     setTimeout(() => window.scrollTo({ top: savedScrollYRef.current, behavior: 'instant' as ScrollBehavior }), 0);
+  }, []);
+
+  const handleStepBack = useCallback(() => {
+    const stack = sessionHistoryRef.current;
+    if (stack.length > 0) {
+      const prevId = stack.pop()!;
+      const cached = detailCacheRef.current.get(prevId);
+      if (cached) {
+        setSessionDetail(cached.detail);
+        setDetailLoading(false);
+      } else {
+        setSessionDetail(null);
+      }
+      const prevHash = `#/session/${encodeURIComponent(prevId)}`;
+      history.replaceState(null, '', `${window.location.pathname}${window.location.search}${prevHash}`);
+      setActiveSessionId(prevId);
+      window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+      return;
+    }
+    backToOverview();
+  }, [backToOverview]);
+
+  const openLimitManager = useCallback(() => {
+    setShowDatePicker(false);
+    setShowGuardSettings(true);
+    setFocusLimitSeq((seq) => seq + 1);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  const handleContextLimitUpdated = useCallback((nextCfg: GlobalOverview['contextConfig']) => {
+    setOverview((prev) => (prev ? { ...prev, contextConfig: nextCfg } : prev));
+    setSessionDetail((prev) => (prev ? { ...prev, contextConfig: nextCfg } : prev));
+    for (const [k, v] of detailCacheRef.current.entries()) {
+      detailCacheRef.current.set(k, {
+        ...v,
+        detail: { ...v.detail, contextConfig: nextCfg }
+      });
+    }
   }, []);
 
   const fetchSessionDetail = useCallback(async (id: string, silent = false) => {
@@ -318,10 +382,20 @@ export default function App() {
         signal: controller.signal
       });
       if (res.ok) {
-        const data = await res.json();
-        if (activeSessionIdRef.current === id && !controller.signal.aborted) {
-          lastLoadedDetailIdRef.current = id;
-          setSessionDetail(data);
+        const data: SessionDetail = await res.json();
+        if (!controller.signal.aborted) {
+          if (detailCacheRef.current.size >= 24 && !detailCacheRef.current.has(id)) {
+            const oldestKey = detailCacheRef.current.keys().next().value;
+            if (oldestKey) detailCacheRef.current.delete(oldestKey);
+          }
+          detailCacheRef.current.set(id, {
+            version: lastServerVersionRef.current,
+            detail: data
+          });
+          if (activeSessionIdRef.current === id) {
+            lastLoadedDetailIdRef.current = id;
+            setSessionDetail(data);
+          }
         }
       }
     } catch (err) {
@@ -461,7 +535,7 @@ export default function App() {
     probeServerVersion
   ]);
 
-  // Fetch detail when activeSessionId changes (gated by visibility)
+  // Fetch detail when activeSessionId changes (gated by visibility, instant hit from detailCacheRef)
   useEffect(() => {
     if (!activeSessionId) {
       lastLoadedDetailIdRef.current = null;
@@ -469,8 +543,18 @@ export default function App() {
       return;
     }
     if (!isPaneActive) return;
+    const cached = detailCacheRef.current.get(activeSessionId);
+    if (cached) {
+      setSessionDetail(cached.detail);
+      lastLoadedDetailIdRef.current = activeSessionId;
+      if (cached.version !== null && cached.version === lastServerVersionRef.current) {
+        return;
+      }
+      void fetchSessionDetail(activeSessionId, true);
+      return;
+    }
     const isSameSession = lastLoadedDetailIdRef.current === activeSessionId;
-    fetchSessionDetail(activeSessionId, isSameSession);
+    void fetchSessionDetail(activeSessionId, isSameSession);
   }, [activeSessionId, isPaneActive, fetchSessionDetail]);
 
   // Lightweight HTTP/1.1-safe version polling (replaces persistent SSE EventSource; paused when hidden)
@@ -534,6 +618,7 @@ export default function App() {
     setShowDatePicker((prev) => {
       const next = !prev;
       if (next) {
+        setShowGuardSettings(false);
         if (customRange) {
           setDraftStart(customRange.start);
           setDraftEnd(customRange.end);
@@ -562,7 +647,9 @@ export default function App() {
     setShowDatePicker(false);
   };
 
-  const applyQuickCustomPreset = (preset: 'yesterday' | 'this_week' | 'this_month' | 'last_month') => {
+  const applyQuickCustomPreset = (
+    preset: 'yesterday' | 'this_week' | 'this_month' | 'last_month' | '90d' | 'this_year' | 'all_history'
+  ) => {
     const now = new Date();
     const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
     if (preset === 'yesterday') {
@@ -584,9 +671,29 @@ export default function App() {
       applyCustomDateRange(formatLocalDateInput(start), formatLocalDateInput(today));
       return;
     }
-    const start = new Date(today.getFullYear(), today.getMonth() - 1, 1);
-    const end = new Date(today.getFullYear(), today.getMonth(), 0);
-    applyCustomDateRange(formatLocalDateInput(start), formatLocalDateInput(end));
+    if (preset === 'last_month') {
+      const start = new Date(today.getFullYear(), today.getMonth() - 1, 1);
+      const end = new Date(today.getFullYear(), today.getMonth(), 0);
+      applyCustomDateRange(formatLocalDateInput(start), formatLocalDateInput(end));
+      return;
+    }
+    if (preset === '90d') {
+      const start = new Date(today);
+      start.setDate(start.getDate() - 89);
+      applyCustomDateRange(formatLocalDateInput(start), formatLocalDateInput(today));
+      return;
+    }
+    if (preset === 'this_year') {
+      const start = new Date(today.getFullYear(), 0, 1);
+      applyCustomDateRange(formatLocalDateInput(start), formatLocalDateInput(today));
+      return;
+    }
+    const earliest = heatmap?.minDate || overview?.dateFrom;
+    if (earliest) {
+      applyCustomDateRange(earliest, formatLocalDateInput(today));
+    } else {
+      handleSelectTimeRange('all');
+    }
   };
 
   // Derived latest activity timestamp per model from sessions
@@ -665,18 +772,45 @@ export default function App() {
     return 0;
   }, [overview]);
 
+  const isGroupingActive = groupByParent && (selectedType === 'ALL' || selectedType === 'main');
+
   const filteredSessions = useMemo(() => {
     const q = search.trim().toLowerCase();
-    const list = sessions.filter((s) => {
-      const matchSearch =
-        !q ||
-        s.title.toLowerCase().includes(q) ||
-        s.conversation_id.toLowerCase().includes(q) ||
-        (s.agentName && s.agentName.toLowerCase().includes(q)) ||
-        (s.modelsUsed && s.modelsUsed.some((m) => m.toLowerCase().includes(q)));
+    const presentIds = new Set(sessions.map((s) => s.conversation_id));
 
-      const matchModel =
-        selectedModel === 'ALL' || (s.modelsUsed && s.modelsUsed.includes(selectedModel));
+    const matchesQuery = (
+      title: string,
+      id: string,
+      agentName?: string,
+      models?: string[]
+    ) =>
+      !q ||
+      title.toLowerCase().includes(q) ||
+      id.toLowerCase().includes(q) ||
+      Boolean(agentName && agentName.toLowerCase().includes(q)) ||
+      Boolean(models && models.some((m) => m.toLowerCase().includes(q)));
+
+    const list = sessions.filter((s) => {
+      // In parent-rollup mode, fold derived sessions (subagent / workflow / side_query) under their parent row
+      if (isGroupingActive && s.sessionType !== 'main' && s.parentId && presentIds.has(s.parentId)) {
+        return false;
+      }
+
+      const ownMatchSearch = matchesQuery(s.title, s.conversation_id, s.agentName, s.modelsUsed);
+      const childMatchSearch =
+        isGroupingActive &&
+        Boolean(
+          q &&
+            s.derivedSessions?.some((ds) =>
+              matchesQuery(ds.title, ds.conversation_id, ds.agentName, ds.modelsUsed)
+            )
+        );
+      const matchSearch = ownMatchSearch || childMatchSearch;
+
+      const effectiveModels = isGroupingActive
+        ? s.combinedModelsUsed || s.modelsUsed || []
+        : s.modelsUsed || [];
+      const matchModel = selectedModel === 'ALL' || effectiveModels.includes(selectedModel);
 
       const matchType = selectedType === 'ALL' || s.sessionType === selectedType;
       return matchSearch && matchModel && matchType;
@@ -685,19 +819,29 @@ export default function App() {
     const mult = tableSort.dir === 'desc' ? -1 : 1;
     return [...list].sort((a, b) => {
       switch (tableSort.key) {
-        case 'calls':
-          return (a.calls - b.calls) * mult;
+        case 'calls': {
+          const ca = isGroupingActive ? (a.combinedCalls ?? a.calls) : a.calls;
+          const cb = isGroupingActive ? (b.combinedCalls ?? b.calls) : b.calls;
+          return (ca - cb) * mult;
+        }
         case 'speed':
           return ((a.streamTps ?? -1) - (b.streamTps ?? -1)) * mult;
         case 'context':
           return ((a.currentContextTokens || 0) - (b.currentContextTokens || 0)) * mult;
         case 'tokens': {
-          const ta = a.totalInputTokens + a.totalCacheReadTokens + a.totalOutputTokens;
-          const tb = b.totalInputTokens + b.totalCacheReadTokens + b.totalOutputTokens;
+          const ta = isGroupingActive
+            ? (a.combinedTokens ?? a.totalInputTokens + a.totalCacheReadTokens + a.totalOutputTokens)
+            : a.totalInputTokens + a.totalCacheReadTokens + a.totalOutputTokens;
+          const tb = isGroupingActive
+            ? (b.combinedTokens ?? b.totalInputTokens + b.totalCacheReadTokens + b.totalOutputTokens)
+            : b.totalInputTokens + b.totalCacheReadTokens + b.totalOutputTokens;
           return (ta - tb) * mult;
         }
-        case 'cost':
-          return ((a.estimatedCostUsd ?? 0) - (b.estimatedCostUsd ?? 0)) * mult;
+        case 'cost': {
+          const ca = isGroupingActive ? (a.combinedCostUsd ?? a.estimatedCostUsd ?? 0) : (a.estimatedCostUsd ?? 0);
+          const cb = isGroupingActive ? (b.combinedCostUsd ?? b.estimatedCostUsd ?? 0) : (b.estimatedCostUsd ?? 0);
+          return (ca - cb) * mult;
+        }
         case 'time':
         default: {
           const ta = new Date(a.last_modified_time || 0).getTime();
@@ -706,7 +850,21 @@ export default function App() {
         }
       }
     });
-  }, [sessions, search, selectedModel, selectedType, tableSort]);
+  }, [sessions, search, selectedModel, selectedType, tableSort, isGroupingActive]);
+
+  const toggleExpandParent = (id: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    setExpandedParents((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  const previewSession = useMemo(() => {
+    if (!activeSessionId) return null;
+    return (
+      sessions.find((s) => s.conversation_id === activeSessionId) ||
+      overview?.activeSessions?.find((s) => s.conversation_id === activeSessionId) ||
+      null
+    );
+  }, [activeSessionId, sessions, overview]);
 
   const toggleTableSort = (key: TableSortKey) => {
     setTableSort((prev) =>
@@ -714,20 +872,28 @@ export default function App() {
     );
   };
 
-  const renderTypeTag = (session: SessionItem) => {
-    if (session.sessionType === 'subagent') {
+  const renderKindBadge = (sessionType: SessionKind, agentName?: string) => {
+    if (sessionType === 'workflow') {
       return (
-        <span className="type-tag subagent">
-          <Bot size={11} />
-          {session.agentName ? `子任务 · ${session.agentName}` : '子智能体'}
+        <span className="type-tag workflow">
+          <GitBranch size={11} />
+          {agentName ? `工作流 · ${agentName}` : '工作流'}
         </span>
       );
     }
-    if (session.sessionType === 'side_query') {
+    if (sessionType === 'subagent') {
+      return (
+        <span className="type-tag subagent">
+          <Bot size={11} />
+          {agentName ? `子代理 · ${agentName}` : '子代理'}
+        </span>
+      );
+    }
+    if (sessionType === 'side_query') {
       return (
         <span className="type-tag side_query">
           <Compass size={11} />
-          侧栏提问
+          侧边对话
         </span>
       );
     }
@@ -737,6 +903,21 @@ export default function App() {
         主会话
       </span>
     );
+  };
+
+  const renderTypeTag = (session: SessionItem) =>
+    renderKindBadge(session.sessionType, session.agentName);
+
+  const formatDerivedSummaryText = (session: SessionItem): string => {
+    const dc = session.derivedCounts;
+    if (!dc || dc.total <= 0) {
+      return session.childCount > 0 ? `+${session.childCount} 派生` : '';
+    }
+    const parts: string[] = [];
+    if (dc.subagent > 0) parts.push(`+${dc.subagent} 子代理`);
+    if (dc.workflow > 0) parts.push(`+${dc.workflow} 工作流`);
+    if (dc.side_query > 0) parts.push(`+${dc.side_query} 侧边`);
+    return parts.join(' · ');
   };
 
   const renderSortIcon = (key: TableSortKey) => {
@@ -772,7 +953,7 @@ export default function App() {
                   <Activity size={16} strokeWidth={2.4} />
                 </span>
                 <span className="brand-text">
-                  <h1 className="brand-title">{isCompact ? 'Token Monitor' : 'Antigravity Monitor'}</h1>
+                  <h1 className="brand-title">Antigravity Monitor</h1>
                   <span className="brand-subtitle">
                     {activeSessionId ? '会话深度分析' : rangeCaption}
                   </span>
@@ -840,7 +1021,13 @@ export default function App() {
               <button
                 type="button"
                 className={`btn-ghost btn-icon ${showGuardSettings ? 'privacy-active' : ''}`}
-                onClick={() => setShowGuardSettings((v) => !v)}
+                onClick={() => {
+                  setShowGuardSettings((v) => {
+                    const next = !v;
+                    if (next) setShowDatePicker(false);
+                    return next;
+                  });
+                }}
                 aria-pressed={showGuardSettings}
                 title="预算与上下文守卫设置"
               >
@@ -901,7 +1088,7 @@ export default function App() {
                   <button
                     key={item.id}
                     type="button"
-                    className={`seg-btn ${!selectedDate && !customRange && timeRange === item.id ? 'active' : ''}`}
+                    className={`seg-btn ${!showDatePicker && !selectedDate && !customRange && timeRange === item.id ? 'active' : ''}`}
                     onClick={() => handleSelectTimeRange(item.id)}
                   >
                     {isCompact ? item.compactLabel : item.label}
@@ -954,6 +1141,32 @@ export default function App() {
                     >
                       上月
                     </button>
+                    <button
+                      type="button"
+                      className="preset-pill"
+                      onClick={() => applyQuickCustomPreset('90d')}
+                    >
+                      近 90 天
+                    </button>
+                    <button
+                      type="button"
+                      className="preset-pill"
+                      onClick={() => applyQuickCustomPreset('this_year')}
+                    >
+                      今年
+                    </button>
+                    <button
+                      type="button"
+                      className="preset-pill"
+                      onClick={() => applyQuickCustomPreset('all_history')}
+                    >
+                      最早至今
+                    </button>
+                  </div>
+
+                  <div className="custom-date-hint">
+                    支持任意历史跨度（本地最早记录：
+                    <span className="mono">{heatmap?.minDate || overview?.dateFrom || '不限'}</span>）
                   </div>
 
                   <form
@@ -1026,16 +1239,28 @@ export default function App() {
         <SessionDetailPage
           sessionId={activeSessionId}
           detail={sessionDetail}
+          preview={previewSession}
           loading={detailLoading}
           privacyMode={privacyMode}
-          onBack={backToOverview}
+          guardDrawer={
+            <GuardSettingsDrawer
+              open={showGuardSettings}
+              focusLimitSeq={focusLimitSeq}
+              onClose={() => setShowGuardSettings(false)}
+              onContextLimitUpdated={handleContextLimitUpdated}
+            />
+          }
+          onBack={handleStepBack}
           onOpenSession={openSession}
+          onOpenLimitSettings={openLimitManager}
         />
       ) : (
         <main className="app-main">
           <GuardSettingsDrawer
             open={showGuardSettings}
+            focusLimitSeq={focusLimitSeq}
             onClose={() => setShowGuardSettings(false)}
+            onContextLimitUpdated={handleContextLimitUpdated}
           />
 
           {customRange && (
@@ -1133,6 +1358,7 @@ export default function App() {
                 onSelectSession={(id) => setFollowHost(Boolean(hostConversationId && id === hostConversationId))}
                 onFollowHost={() => setFollowHost(true)}
                 onOpenSession={openSession}
+                onOpenLimitSettings={openLimitManager}
               />
               <QuotaPanel
                 quota={quota}
@@ -1149,7 +1375,7 @@ export default function App() {
             {/* KPI 1: Total Tokens & Cache Hit */}
             <article className="kpi-card">
               <div className="kpi-top">
-                <span className="kpi-label">{isCompact ? 'Token 与缓存' : '周期 Token 流转与缓存效率'}</span>
+                <span className="kpi-label">{isCompact ? 'Token 与缓存' : 'Token 流转与缓存效率'}</span>
                 {(overview?.totalCacheAnomalies ?? 0) > 0 ? (
                   <span
                     className="anomaly-pill"
@@ -1245,7 +1471,7 @@ export default function App() {
                   {overview?.totalSessions.toLocaleString() ?? '-'}
                 </span>
                 <span className="kpi-unit">
-                  会话 · {overview?.totalCompactions ?? 0} 压
+                  会话 · {overview?.totalCompactions ?? 0} 次压缩
                 </span>
               </div>
               <div className="kpi-inline-links">
@@ -1254,7 +1480,7 @@ export default function App() {
                   className="kpi-link-btn"
                   onClick={() => setSelectedType(selectedType === 'main' ? 'ALL' : 'main')}
                 >
-                  主 {overview?.typeCounts?.main ?? 0}
+                  {isCompact ? '主' : '主会话'} {overview?.typeCounts?.main ?? 0}
                 </button>
                 <span className="panel-meta">·</span>
                 <button
@@ -1262,15 +1488,27 @@ export default function App() {
                   className="kpi-link-btn"
                   onClick={() => setSelectedType(selectedType === 'subagent' ? 'ALL' : 'subagent')}
                 >
-                  子 {overview?.typeCounts?.subagent ?? 0}
+                  {isCompact ? '子' : '子代理'} {overview?.typeCounts?.subagent ?? 0}
                 </button>
+                {(overview?.typeCounts?.workflow ?? 0) > 0 && (
+                  <>
+                    <span className="panel-meta">·</span>
+                    <button
+                      type="button"
+                      className="kpi-link-btn"
+                      onClick={() => setSelectedType(selectedType === 'workflow' ? 'ALL' : 'workflow')}
+                    >
+                      {isCompact ? '流' : '工作流'} {overview?.typeCounts?.workflow ?? 0}
+                    </button>
+                  </>
+                )}
                 <span className="panel-meta">·</span>
                 <button
                   type="button"
                   className="kpi-link-btn"
                   onClick={() => setSelectedType(selectedType === 'side_query' ? 'ALL' : 'side_query')}
                 >
-                  侧 {overview?.typeCounts?.side_query ?? 0}
+                  {isCompact ? '侧' : '侧边'} {overview?.typeCounts?.side_query ?? 0}
                 </button>
               </div>
             </article>
@@ -1299,6 +1537,7 @@ export default function App() {
                 onSelectSession={(id) => setFollowHost(Boolean(hostConversationId && id === hostConversationId))}
                 onFollowHost={() => setFollowHost(true)}
                 onOpenSession={openSession}
+                onOpenLimitSettings={openLimitManager}
               />
               <TokenHeatmap
                 data={heatmap}
@@ -1306,6 +1545,7 @@ export default function App() {
                 onSelectDate={(d) => {
                   setCustomRange(null);
                   setSelectedDate(d);
+                  if (timeRange === 'custom') setTimeRange('7d');
                 }}
               />
             </section>
@@ -1318,6 +1558,7 @@ export default function App() {
               onSelectDate={(d) => {
                 setCustomRange(null);
                 setSelectedDate(d);
+                if (timeRange === 'custom') setTimeRange('7d');
                 if (d) setCompactTab('sessions');
               }}
             />
@@ -1330,7 +1571,7 @@ export default function App() {
               <div className="panel-title-wrap">
                 <h2 className="panel-title">模型端点分布与性能对比</h2>
                 <span className="panel-meta">
-                  当前周期检测到 {sortedModels.length} 个物理端点 · 点击卡片筛选下方会话
+                  共 {sortedModels.length} 个活跃端点
                 </span>
               </div>
 
@@ -1434,7 +1675,7 @@ export default function App() {
                             style={{ backgroundColor: item.color }}
                             aria-hidden="true"
                           />
-                          <span className="model-name-text">{parts.base}</span>
+                          <span className="model-name-text" title={parts.base}>{parts.base}</span>
                           {parts.tier && (
                             <span className={`tier-pill ${parts.tone}`}>{parts.tier}</span>
                           )}
@@ -1518,10 +1759,10 @@ export default function App() {
                       style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
                     >
                       <FolderKanban size={15} />
-                      按项目（Workspace）成本分摊
+                      按项目成本分摊
                     </h2>
                     <span className="panel-meta">
-                      共 {overview.workspaceBreakdown.length} 个项目 · 点击项目卡片可联动筛选全部指标与会话
+                      共 {overview.workspaceBreakdown.length} 个项目
                     </span>
                   </div>
                   {selectedWorkspace && (
@@ -1565,7 +1806,7 @@ export default function App() {
                         title={privacyMode ? displayLabel : ws.key || ws.label}
                       >
                         <div className="workspace-tile-top">
-                          <span className="workspace-tile-name">{displayLabel}</span>
+                          <span className="workspace-tile-name" title={displayLabel}>{displayLabel}</span>
                           <span className="mono" style={{ color: 'var(--cost)', fontWeight: 700 }}>
                             {formatUsd(ws.estimatedCostUsd)}
                           </span>
@@ -1659,12 +1900,28 @@ export default function App() {
               </div>
 
               <div className="toolbar-right">
+                {(selectedType === 'ALL' || selectedType === 'main') && (
+                  <button
+                    type="button"
+                    className={`btn-ghost rollup-toggle-btn ${groupByParent ? 'privacy-active' : ''}`}
+                    aria-pressed={groupByParent}
+                    onClick={() => setGroupByParent((v) => !v)}
+                    title="开启后将子代理、run_workflow 工作流与 /btw 侧边对话归并到所属主会话合并汇总；关闭则平铺展示每条独立会话"
+                  >
+                    <Layers size={13} />
+                    <span>{groupByParent ? '主从汇总' : '平铺明细'}</span>
+                  </button>
+                )}
+
                 <div className="segmented" role="group" aria-label="会话类型筛选">
                   {[
                     { id: 'ALL', label: `全部 ${overview?.totalSessions ?? 0}` },
                     { id: 'main', label: `主会话 ${overview?.typeCounts?.main ?? 0}` },
-                    { id: 'subagent', label: `子任务 ${overview?.typeCounts?.subagent ?? 0}` },
-                    { id: 'side_query', label: `侧栏 ${overview?.typeCounts?.side_query ?? 0}` }
+                    { id: 'subagent', label: `子代理 ${overview?.typeCounts?.subagent ?? 0}` },
+                    ...((overview?.typeCounts?.workflow ?? 0) > 0 || selectedType === 'workflow'
+                      ? [{ id: 'workflow', label: `工作流 ${overview?.typeCounts?.workflow ?? 0}` }]
+                      : []),
+                    { id: 'side_query', label: `侧边 ${overview?.typeCounts?.side_query ?? 0}` }
                   ].map((t) => (
                     <button
                       key={t.id}
@@ -1691,10 +1948,18 @@ export default function App() {
                   <div className="empty-cell">当前时间范围或筛选条件下无匹配会话</div>
                 ) : (
                   filteredSessions.slice(0, 120).map((session) => {
-                    const totalSessTokens =
+                    const ownTokens =
                       session.totalInputTokens +
                       session.totalCacheReadTokens +
                       session.totalOutputTokens;
+                    const hasDerived =
+                      isGroupingActive && Boolean(session.derivedSessions && session.derivedSessions.length > 0);
+                    const totalSessTokens = hasDerived
+                      ? (session.combinedTokens ?? ownTokens)
+                      : ownTokens;
+                    const displayCost = hasDerived
+                      ? (session.combinedCostUsd ?? session.estimatedCostUsd)
+                      : session.estimatedCostUsd;
                     const ctxPct =
                       effectiveLimit > 0
                         ? Math.min(100, ((session.currentContextTokens || 0) / effectiveLimit) * 100)
@@ -1704,78 +1969,140 @@ export default function App() {
                       ? maskSessionTitle(session.conversation_id, session.sessionType, session.agentName)
                       : session.title;
                     const isCurrentHost = hostConversationId === session.conversation_id;
+                    const isExpanded = Boolean(expandedParents[session.conversation_id]);
+                    const derivedSummary = formatDerivedSummaryText(session);
 
                     return (
-                      <div
-                        key={session.conversation_id}
-                        role="listitem"
-                        tabIndex={0}
-                        className={`compact-session-card ${isCurrentHost ? 'is-host' : ''}`}
-                        onClick={() => openSession(session.conversation_id)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' || e.key === ' ') {
-                            e.preventDefault();
-                            openSession(session.conversation_id);
-                          }
-                        }}
-                      >
-                        <div className="compact-session-top">
-                          <div className="session-meta-row">
-                            {renderTypeTag(session)}
-                            {isCurrentHost && <span className="host-follow-pill">当前</span>}
-                            {session.childCount > 0 && (
-                              <span className="child-count-tag">+{session.childCount}</span>
+                      <React.Fragment key={session.conversation_id}>
+                        <div
+                          role="listitem"
+                          tabIndex={0}
+                          className={`compact-session-card ${isCurrentHost ? 'is-host' : ''}`}
+                          onClick={() => openSession(session.conversation_id)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              openSession(session.conversation_id);
+                            }
+                          }}
+                        >
+                          <div className="compact-session-top">
+                            <div className="session-meta-row" style={{ flexWrap: 'wrap' }}>
+                              {renderTypeTag(session)}
+                              {isCurrentHost && <span className="host-follow-pill">当前</span>}
+                              {derivedSummary &&
+                                (hasDerived ? (
+                                  <button
+                                    type="button"
+                                    className={`child-expand-btn ${isExpanded ? 'open' : ''}`}
+                                    onClick={(e) => toggleExpandParent(session.conversation_id, e)}
+                                    aria-expanded={isExpanded}
+                                    title="展开或收起关联的子代理、工作流与侧边对话明细"
+                                  >
+                                    <span>{derivedSummary}</span>
+                                    {isExpanded ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
+                                  </button>
+                                ) : (
+                                  <span className="child-count-tag">{derivedSummary}</span>
+                                ))}
+                            </div>
+                            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                              {canJumpConv && (
+                                <button
+                                  type="button"
+                                  className="jump-conv-btn"
+                                  title="在 Antigravity 左侧主窗口打开此对话"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    jumpToHostConversation(session.conversation_id);
+                                  }}
+                                >
+                                  <ExternalLink size={11} />
+                                </button>
+                              )}
+                              <span className="cell-secondary" style={{ marginTop: 0 }}>
+                                {formatRelativeTime(session.last_modified_time)}
+                              </span>
+                            </div>
+                          </div>
+                          <div className={`compact-session-title ${privacyMode ? 'masked' : ''}`}>
+                            {displayTitle}
+                          </div>
+                          <div className="compact-session-metrics">
+                            <span className="mono">{formatCompactTokens(totalSessTokens)}</span>
+                            <span className="mono" style={{ color: 'var(--cost)', fontWeight: 600 }}>
+                              {formatUsd(displayCost)}
+                            </span>
+                            {hasDerived && (
+                              <span className="cell-secondary" style={{ marginTop: 0 }}>
+                                (主 {formatUsd(session.estimatedCostUsd)})
+                              </span>
+                            )}
+                            <span className="mono">
+                              水位 {formatCompactTokens(session.currentContextTokens)} ({Math.round(ctxPct)}%)
+                            </span>
+                            {session.compactionCount > 0 && (
+                              <span className="cp-mini-badge">{session.compactionCount} 压</span>
+                            )}
+                            {(session.cacheAnomalyCount ?? 0) > 0 && (
+                              <span
+                                className="anomaly-mini-badge"
+                                title={`短间隔异常掉缓存 ${session.cacheAnomalyCount} 次，估算多花 ${formatUsd(session.cacheAnomalyWastedUsd)}`}
+                              >
+                                {session.cacheAnomalyCount} 掉缓存
+                              </span>
                             )}
                           </div>
-                          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                            {canJumpConv && (
-                              <button
-                                type="button"
-                                className="jump-conv-btn"
-                                title="在 Antigravity 左侧主窗口打开此对话"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  jumpToHostConversation(session.conversation_id);
+                          <div className="table-ctx-bar" aria-hidden="true">
+                            <div
+                              className={`table-ctx-fill ${ctxHealth}`}
+                              style={{ width: `${Math.max(ctxPct, session.currentContextTokens > 0 ? 2 : 0)}%` }}
+                            />
+                          </div>
+                        </div>
+
+                        {hasDerived &&
+                          isExpanded &&
+                          session.derivedSessions!.map((ds) => {
+                            const dsTitle = privacyMode
+                              ? maskSessionTitle(ds.conversation_id, ds.sessionType, ds.agentName)
+                              : ds.title;
+                            return (
+                              <div
+                                key={ds.conversation_id}
+                                role="listitem"
+                                tabIndex={0}
+                                className="compact-session-card nested-child-card"
+                                onClick={() => openSession(ds.conversation_id)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' || e.key === ' ') {
+                                    e.preventDefault();
+                                    openSession(ds.conversation_id);
+                                  }
                                 }}
                               >
-                                <ExternalLink size={11} />
-                              </button>
-                            )}
-                            <span className="cell-secondary" style={{ marginTop: 0 }}>
-                              {formatRelativeTime(session.last_modified_time)}
-                            </span>
-                          </div>
-                        </div>
-                        <div className={`compact-session-title ${privacyMode ? 'masked' : ''}`}>
-                          {displayTitle}
-                        </div>
-                        <div className="compact-session-metrics">
-                          <span className="mono">{formatCompactTokens(totalSessTokens)}</span>
-                          <span className="mono" style={{ color: 'var(--cost)' }}>
-                            {formatUsd(session.estimatedCostUsd)}
-                          </span>
-                          <span className="mono">
-                            水位 {formatCompactTokens(session.currentContextTokens)} ({Math.round(ctxPct)}%)
-                          </span>
-                          {session.compactionCount > 0 && (
-                            <span className="cp-mini-badge">{session.compactionCount} 压</span>
-                          )}
-                          {(session.cacheAnomalyCount ?? 0) > 0 && (
-                            <span
-                              className="anomaly-mini-badge"
-                              title={`短间隔异常掉缓存 ${session.cacheAnomalyCount} 次，估算多花 ${formatUsd(session.cacheAnomalyWastedUsd)}`}
-                            >
-                              {session.cacheAnomalyCount} 掉缓存
-                            </span>
-                          )}
-                        </div>
-                        <div className="table-ctx-bar" aria-hidden="true">
-                          <div
-                            className={`table-ctx-fill ${ctxHealth}`}
-                            style={{ width: `${Math.max(ctxPct, session.currentContextTokens > 0 ? 2 : 0)}%` }}
-                          />
-                        </div>
-                      </div>
+                                <div className="compact-session-top">
+                                  <div className="session-meta-row">
+                                    {renderKindBadge(ds.sessionType, ds.agentName)}
+                                  </div>
+                                  <span className="cell-secondary" style={{ marginTop: 0 }}>
+                                    {formatRelativeTime(ds.last_modified_time)}
+                                  </span>
+                                </div>
+                                <div className={`compact-session-title ${privacyMode ? 'masked' : ''}`}>
+                                  {dsTitle}
+                                </div>
+                                <div className="compact-session-metrics">
+                                  <span className="mono">{ds.calls} 步</span>
+                                  <span className="mono">{formatCompactTokens(ds.totalTokens)}</span>
+                                  <span className="mono" style={{ color: 'var(--cost)' }}>
+                                    {formatUsd(ds.estimatedCostUsd)}
+                                  </span>
+                                </div>
+                              </div>
+                            );
+                          })}
+                      </React.Fragment>
                     );
                   })
                 )}
@@ -1816,7 +2143,7 @@ export default function App() {
                         className={`sort-btn ${tableSort.key === 'tokens' ? 'active' : ''}`}
                         onClick={() => toggleTableSort('tokens')}
                       >
-                        Tokens / 步数 {renderSortIcon('tokens')}
+                        {isGroupingActive ? '合并 Tokens / 步数' : 'Tokens / 步数'} {renderSortIcon('tokens')}
                       </button>
                     </th>
                     <th aria-sort={tableSort.key === 'cost' ? (tableSort.dir === 'asc' ? 'ascending' : 'descending') : 'none'}>
@@ -1825,7 +2152,7 @@ export default function App() {
                         className={`sort-btn ${tableSort.key === 'cost' ? 'active' : ''}`}
                         onClick={() => toggleTableSort('cost')}
                       >
-                        估算费用 {renderSortIcon('cost')}
+                        {isGroupingActive ? '合并估算费用' : '估算费用'} {renderSortIcon('cost')}
                       </button>
                     </th>
                     <th
@@ -1857,16 +2184,35 @@ export default function App() {
                     </tr>
                   ) : (
                     filteredSessions.map((session) => {
-                      const totalSessTokens =
+                      const ownTokens =
                         session.totalInputTokens +
                         session.totalCacheReadTokens +
                         session.totalOutputTokens;
+                      const hasDerived =
+                        isGroupingActive &&
+                        Boolean(session.derivedSessions && session.derivedSessions.length > 0);
+                      const totalSessTokens = hasDerived
+                        ? (session.combinedTokens ?? ownTokens)
+                        : ownTokens;
+                      const derivedTokens = Math.max(0, totalSessTokens - ownTokens);
+                      const totalCalls = hasDerived
+                        ? (session.combinedCalls ?? session.calls)
+                        : session.calls;
+                      const displayCost = hasDerived
+                        ? (session.combinedCostUsd ?? session.estimatedCostUsd)
+                        : session.estimatedCostUsd;
+                      const derivedCost = Math.max(0, displayCost - session.estimatedCostUsd);
+
                       const ctxPct =
                         effectiveLimit > 0
                           ? Math.min(100, ((session.currentContextTokens || 0) / effectiveLimit) * 100)
                           : 0;
                       const ctxHealth = getContextHealthClass(ctxPct);
-                      const sortedSessModels = [...session.modelsUsed].sort(
+                      const modelPool =
+                        hasDerived && session.combinedModelsUsed?.length
+                          ? session.combinedModelsUsed
+                          : session.modelsUsed;
+                      const sortedSessModels = [...modelPool].sort(
                         (a, b) => (session.modelCounts[b] || 0) - (session.modelCounts[a] || 0)
                       );
                       const shownModels = sortedSessModels.slice(0, 2);
@@ -1878,153 +2224,262 @@ export default function App() {
                       const displayId = privacyMode
                         ? maskSessionId(session.conversation_id)
                         : session.conversation_id.slice(0, 8);
+                      const isExpanded = Boolean(expandedParents[session.conversation_id]);
+                      const derivedSummary = formatDerivedSummaryText(session);
 
                       return (
-                        <tr
-                          key={session.conversation_id}
-                          tabIndex={0}
-                          onClick={() => openSession(session.conversation_id)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' || e.key === ' ') {
-                              e.preventDefault();
-                              openSession(session.conversation_id);
-                            }
-                          }}
-                        >
-                          <th scope="row" className="session-cell">
-                            <div className="session-meta-row">
-                              {renderTypeTag(session)}
-                              <span className="session-id">{displayId}</span>
-                              {session.childCount > 0 && (
-                                <span className="child-count-tag">+{session.childCount} 子任务</span>
-                              )}
-                            </div>
-                            <div
-                              className={`session-title ${privacyMode ? 'masked' : ''}`}
-                              title={displayTitle}
-                            >
-                              {displayTitle}
-                            </div>
-                          </th>
+                        <React.Fragment key={session.conversation_id}>
+                          <tr
+                            tabIndex={0}
+                            onClick={() => openSession(session.conversation_id)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                openSession(session.conversation_id);
+                              }
+                            }}
+                          >
+                            <th scope="row" className="session-cell">
+                              <div className="session-meta-row" style={{ flexWrap: 'wrap' }}>
+                                {renderTypeTag(session)}
+                                <span className="session-id">{displayId}</span>
+                                {derivedSummary &&
+                                  (hasDerived ? (
+                                    <button
+                                      type="button"
+                                      className={`child-expand-btn ${isExpanded ? 'open' : ''}`}
+                                      onClick={(e) => toggleExpandParent(session.conversation_id, e)}
+                                      aria-expanded={isExpanded}
+                                      title="点击展开或收起关联的子代理、run_workflow 工作流与 /btw 侧边对话"
+                                    >
+                                      <span>{derivedSummary}</span>
+                                      {isExpanded ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
+                                    </button>
+                                  ) : (
+                                    <span className="child-count-tag">{derivedSummary}</span>
+                                  ))}
+                              </div>
+                              <div
+                                className={`session-title ${privacyMode ? 'masked' : ''}`}
+                                title={displayTitle}
+                              >
+                                {displayTitle}
+                              </div>
+                            </th>
 
-                          <td>
-                            <div className="models-cell">
-                              {shownModels.map((m) => (
-                                <ModelBadge
-                                  key={m}
-                                  model={m}
-                                  count={session.modelCounts[m]}
-                                  title={`${m}: ${session.modelCounts[m] || 0} 次`}
-                                />
-                              ))}
-                              {extraModelCount > 0 && (
-                                <span
-                                  className="model-badge"
-                                  title={sortedSessModels
-                                    .slice(2)
-                                    .map((m) => `${m} (${session.modelCounts[m] || 0})`)
-                                    .join(', ')}
-                                >
-                                  +{extraModelCount}
-                                </span>
-                              )}
-                            </div>
-                          </td>
-
-                          <td>
-                            <div className="table-ctx-cell">
-                              <div className="table-ctx-top">
-                                <span className="cell-primary" style={{ fontSize: 12.5 }}>
-                                  {formatCompactTokens(session.currentContextTokens)}
-                                </span>
-                                {session.compactionCount > 0 && (
-                                  <span className="cp-mini-badge">{session.compactionCount} 压</span>
-                                )}
-                                {(session.cacheAnomalyCount ?? 0) > 0 && (
+                            <td>
+                              <div className="models-cell">
+                                {shownModels.map((m) => (
+                                  <ModelBadge
+                                    key={m}
+                                    model={m}
+                                    count={session.modelCounts[m]}
+                                    title={
+                                      session.modelCounts[m]
+                                        ? `${m}: 主会话 ${session.modelCounts[m]} 次`
+                                        : `${m}: 派生会话调用`
+                                    }
+                                  />
+                                ))}
+                                {extraModelCount > 0 && (
                                   <span
-                                    className="anomaly-mini-badge"
-                                    title={`短间隔异常掉缓存 ${session.cacheAnomalyCount} 次，估算多花 ${formatUsd(session.cacheAnomalyWastedUsd)}`}
+                                    className="model-badge"
+                                    title={sortedSessModels
+                                      .slice(2)
+                                      .map((m) => `${m} (${session.modelCounts[m] || '派生'})`)
+                                      .join(', ')}
                                   >
-                                    {session.cacheAnomalyCount} 掉缓存
+                                    +{extraModelCount}
                                   </span>
                                 )}
                               </div>
-                              <div className="table-ctx-bar" aria-hidden="true">
-                                <div
-                                  className={`table-ctx-fill ${ctxHealth}`}
-                                  style={{ width: `${Math.max(ctxPct, session.currentContextTokens > 0 ? 2 : 0)}%` }}
-                                />
-                              </div>
-                            </div>
-                          </td>
+                            </td>
 
-                          <td>
-                            {session.streamTps != null || session.e2eTps != null ? (
-                              <div>
-                                <div className="cell-primary speed">
-                                  {session.streamTps != null ? `${session.streamTps} tok/s` : '-'}
+                            <td>
+                              <div className="table-ctx-cell">
+                                <div className="table-ctx-top">
+                                  <span className="cell-primary" style={{ fontSize: 13 }}>
+                                    {formatCompactTokens(session.currentContextTokens)}
+                                  </span>
+                                  {session.compactionCount > 0 && (
+                                    <span className="cp-mini-badge">{session.compactionCount} 压</span>
+                                  )}
+                                  {(session.cacheAnomalyCount ?? 0) > 0 && (
+                                    <span
+                                      className="anomaly-mini-badge"
+                                      title={`短间隔异常掉缓存 ${session.cacheAnomalyCount} 次，估算多花 ${formatUsd(session.cacheAnomalyWastedUsd)}`}
+                                    >
+                                      {session.cacheAnomalyCount} 掉缓存
+                                    </span>
+                                  )}
                                 </div>
+                                <div className="table-ctx-bar" aria-hidden="true">
+                                  <div
+                                    className={`table-ctx-fill ${ctxHealth}`}
+                                    style={{ width: `${Math.max(ctxPct, session.currentContextTokens > 0 ? 2 : 0)}%` }}
+                                  />
+                                </div>
+                              </div>
+                            </td>
+
+                            <td>
+                              {session.streamTps != null || session.e2eTps != null ? (
+                                <div>
+                                  <div className="cell-primary speed">
+                                    {session.streamTps != null ? `${session.streamTps} tok/s` : '-'}
+                                  </div>
+                                  <div className="cell-secondary">
+                                    E2E {session.e2eTps != null ? `${session.e2eTps}` : '-'}
+                                    {session.avgTtftSec != null ? ` · TTFT ${session.avgTtftSec}s` : ''}
+                                  </div>
+                                </div>
+                              ) : (
+                                <span className="cell-secondary">-</span>
+                              )}
+                            </td>
+
+                            <td>
+                              <div
+                                className="cell-primary"
+                                title={`主会话 ${ownTokens.toLocaleString()}${hasDerived ? ` + 派生 ${derivedTokens.toLocaleString()}` : ''}`}
+                              >
+                                {formatCompactTokens(totalSessTokens)}
+                              </div>
+                              <div className="cell-secondary">
+                                {totalCalls} 步
+                                {hasDerived && derivedTokens > 0
+                                  ? ` · 派生 +${formatCompactTokens(derivedTokens)}`
+                                  : session.thinkingSharePct > 0
+                                    ? ` · 思考 ${session.thinkingSharePct}%`
+                                    : ''}
+                              </div>
+                            </td>
+
+                            <td>
+                              <div className="cell-primary cost">
+                                {formatUsd(displayCost)}
+                              </div>
+                              {hasDerived && derivedCost > 0 && (
                                 <div className="cell-secondary">
-                                  E2E {session.e2eTps != null ? `${session.e2eTps}` : '-'}
-                                  {session.avgTtftSec != null ? ` · TTFT ${session.avgTtftSec}s` : ''}
+                                  主 {formatUsd(session.estimatedCostUsd)} + {formatUsd(derivedCost)}
                                 </div>
+                              )}
+                            </td>
+
+                            <td style={{ textAlign: 'right' }}>
+                              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                                {canJumpConv && (
+                                  <button
+                                    type="button"
+                                    className="jump-conv-btn"
+                                    title="在 Antigravity 主窗口直接打开此对话"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      jumpToHostConversation(session.conversation_id);
+                                    }}
+                                  >
+                                    <ExternalLink size={12} />
+                                  </button>
+                                )}
+                                <span
+                                  className="cell-secondary"
+                                  style={{ marginTop: 0 }}
+                                  title={
+                                    session.last_modified_time
+                                      ? new Date(session.last_modified_time).toLocaleString('zh-CN', { hour12: false })
+                                      : undefined
+                                  }
+                                >
+                                  {formatRelativeTime(session.last_modified_time)}
+                                </span>
+                                <span className="row-chevron" aria-hidden="true">
+                                  <ChevronRight size={15} />
+                                </span>
                               </div>
-                            ) : (
-                              <span className="cell-secondary">-</span>
-                            )}
-                          </td>
+                            </td>
+                          </tr>
 
-                          <td>
-                            <div
-                              className="cell-primary"
-                              title={`输入 ${session.totalInputTokens.toLocaleString()} · 缓存 ${session.totalCacheReadTokens.toLocaleString()} · 输出 ${session.totalOutputTokens.toLocaleString()}`}
-                            >
-                              {formatCompactTokens(totalSessTokens)}
-                            </div>
-                            <div className="cell-secondary">
-                              {session.calls} 步
-                              {session.thinkingSharePct > 0 ? ` · 思考 ${session.thinkingSharePct}%` : ''}
-                            </div>
-                          </td>
-
-                          <td>
-                            <div className="cell-primary cost">
-                              {formatUsd(session.estimatedCostUsd)}
-                            </div>
-                          </td>
-
-                          <td style={{ textAlign: 'right' }}>
-                            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-                              {canJumpConv && (
-                                <button
-                                  type="button"
-                                  className="jump-conv-btn"
-                                  title="在 Antigravity 主窗口直接打开此对话"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    jumpToHostConversation(session.conversation_id);
+                          {hasDerived &&
+                            isExpanded &&
+                            session.derivedSessions!.map((ds) => {
+                              const dsTitle = privacyMode
+                                ? maskSessionTitle(ds.conversation_id, ds.sessionType, ds.agentName)
+                                : ds.title;
+                              const dsId = privacyMode
+                                ? maskSessionId(ds.conversation_id)
+                                : ds.conversation_id.slice(0, 8);
+                              const dsCtxPct =
+                                effectiveLimit > 0
+                                  ? Math.min(100, ((ds.currentContextTokens || 0) / effectiveLimit) * 100)
+                                  : 0;
+                              return (
+                                <tr
+                                  key={ds.conversation_id}
+                                  tabIndex={0}
+                                  className="child-nested-row"
+                                  onClick={() => openSession(ds.conversation_id)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter' || e.key === ' ') {
+                                      e.preventDefault();
+                                      openSession(ds.conversation_id);
+                                    }
                                   }}
                                 >
-                                  <ExternalLink size={12} />
-                                </button>
-                              )}
-                              <span
-                                className="cell-secondary"
-                                style={{ marginTop: 0 }}
-                                title={
-                                  session.last_modified_time
-                                    ? new Date(session.last_modified_time).toLocaleString('zh-CN', { hour12: false })
-                                    : undefined
-                                }
-                              >
-                                {formatRelativeTime(session.last_modified_time)}
-                              </span>
-                              <span className="row-chevron" aria-hidden="true">
-                                <ChevronRight size={15} />
-                              </span>
-                            </div>
-                          </td>
-                        </tr>
+                                  <th scope="row" className="session-cell nested-cell">
+                                    <div className="session-meta-row">
+                                      <span className="nested-branch-mark" aria-hidden="true">└</span>
+                                      {renderKindBadge(ds.sessionType, ds.agentName)}
+                                      <span className="session-id">{dsId}</span>
+                                    </div>
+                                    <div
+                                      className={`session-title nested-title ${privacyMode ? 'masked' : ''}`}
+                                      title={dsTitle}
+                                    >
+                                      {dsTitle}
+                                    </div>
+                                  </th>
+                                  <td>
+                                    <div className="models-cell">
+                                      <ModelBadge model={ds.latestModel} />
+                                    </div>
+                                  </td>
+                                  <td>
+                                    <div className="cell-secondary" style={{ marginTop: 0 }}>
+                                      {formatCompactTokens(ds.currentContextTokens)} ({Math.round(dsCtxPct)}%)
+                                      {ds.compactionCount > 0 ? ` · ${ds.compactionCount} 压` : ''}
+                                    </div>
+                                  </td>
+                                  <td>
+                                    <div className="cell-secondary" style={{ marginTop: 0 }}>
+                                      {ds.streamTps != null ? `${ds.streamTps} tok/s` : '-'}
+                                      {ds.avgTtftSec != null ? ` · ${ds.avgTtftSec}s` : ''}
+                                    </div>
+                                  </td>
+                                  <td>
+                                    <div className="cell-primary" style={{ fontSize: 12 }}>
+                                      {formatCompactTokens(ds.totalTokens)}
+                                    </div>
+                                    <div className="cell-secondary">{ds.calls} 步</div>
+                                  </td>
+                                  <td>
+                                    <div className="cell-primary cost" style={{ fontSize: 12 }}>
+                                      {formatUsd(ds.estimatedCostUsd)}
+                                    </div>
+                                  </td>
+                                  <td style={{ textAlign: 'right' }}>
+                                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                                      <span className="cell-secondary" style={{ marginTop: 0 }}>
+                                        {formatRelativeTime(ds.last_modified_time)}
+                                      </span>
+                                      <span className="row-chevron" aria-hidden="true">
+                                        <ChevronRight size={14} />
+                                      </span>
+                                    </div>
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                        </React.Fragment>
                       );
                     })
                   )}

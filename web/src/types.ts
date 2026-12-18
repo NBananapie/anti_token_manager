@@ -63,6 +63,15 @@ export interface QuotaSnapshot {
   error: string | null;
 }
 
+export type SessionKind = 'main' | 'subagent' | 'workflow' | 'side_query';
+
+export interface DerivedCounts {
+  subagent: number;
+  workflow: number;
+  side_query: number;
+  total: number;
+}
+
 export interface ActiveSessionSnapshot {
   conversation_id: string;
   title: string;
@@ -81,6 +90,10 @@ export interface ActiveSessionSnapshot {
   streamTps: number | null;
   avgTtftSec: number | null;
   childCount: number;
+  derivedCounts?: DerivedCounts;
+  combinedCalls?: number;
+  combinedTokens?: number;
+  combinedCostUsd?: number;
 }
 
 export interface WorkspaceSummary {
@@ -151,6 +164,7 @@ export interface GlobalOverview {
   typeCounts: {
     main: number;
     subagent: number;
+    workflow?: number;
     side_query: number;
   };
   modelTotals: Record<string, number>;
@@ -190,13 +204,40 @@ export interface HeatmapData {
   updatedAt: string;
 }
 
+export interface DerivedSessionPreview {
+  conversation_id: string;
+  title: string;
+  sessionType: SessionKind;
+  agentName: string;
+  parentId: string;
+  latestModel: string;
+  modelsUsed: string[];
+  calls: number;
+  totalTokens: number;
+  currentContextTokens: number;
+  compactionCount: number;
+  cacheAnomalyCount?: number;
+  estimatedCostUsd: number;
+  streamTps: number | null;
+  avgTtftSec: number | null;
+  last_modified_time: string;
+}
+
 export interface SessionItem {
   conversation_id: string;
   title: string;
-  sessionType: 'main' | 'subagent' | 'side_query';
+  sessionType: SessionKind;
   agentName: string;
   parentId: string;
   childCount: number;
+  derivedCounts?: DerivedCounts;
+  combinedModelsUsed?: string[];
+  combinedCalls?: number;
+  combinedTokens?: number;
+  combinedCostUsd?: number;
+  combinedCacheSavingsUsd?: number;
+  combinedCompactions?: number;
+  derivedSessions?: DerivedSessionPreview[];
   workspaceKey?: string;
   workspaceLabel?: string;
   workspaceUris?: string[];
@@ -244,7 +285,9 @@ export interface CheckpointEvent {
 export interface ChildSessionSummary {
   conversation_id: string;
   title: string;
+  sessionType?: SessionKind;
   agentName: string;
+  parentId?: string;
   latestModel: string;
   modelsUsed: string[];
   calls: number;
@@ -290,6 +333,22 @@ export interface SessionDetail extends SessionItem {
   cacheAnomalies?: CacheAnomaly[];
   heavySteps?: HeavyStepSummary[];
   childSessions: ChildSessionSummary[];
+  descendantSessions?: ChildSessionSummary[];
+  combinedTotals?: {
+    sessionCount: number;
+    derivedCount?: number;
+    subagentCount: number;
+    workflowCount?: number;
+    sideQueryCount?: number;
+    totalCalls: number;
+    totalInputTokens: number;
+    totalCacheReadTokens: number;
+    totalOutputTokens: number;
+    totalTokens: number;
+    estimatedCostUsd: number;
+    cacheSavingsUsd: number;
+    compactionCount: number;
+  };
   parentSession: { conversation_id: string; title: string } | null;
   contextConfig: ContextLimitConfig;
   generations: GenerationTurn[];
@@ -426,7 +485,7 @@ export function maskSessionId(id: string): string {
 
 export function maskSessionTitle(
   id: string,
-  sessionType?: 'main' | 'subagent' | 'side_query',
+  sessionType?: SessionKind,
   agentName?: string
 ): string {
   // Derive deterministic short tag (01..99) from conversation_id so titles stay consistent across views
@@ -436,11 +495,14 @@ export function maskSessionTitle(
   }
   const num = String((hash % 99) + 1).padStart(2, '0');
   const shortCode = (id || '0000').slice(0, 4).toUpperCase();
+  if (sessionType === 'workflow') {
+    return agentName ? `工作流 · ${agentName} #${num}` : `工作流代理 #${num}`;
+  }
   if (sessionType === 'subagent') {
-    return agentName ? `子任务 · ${agentName} #${num}` : `子智能体任务 #${num}`;
+    return agentName ? `子代理 · ${agentName} #${num}` : `子智能体任务 #${num}`;
   }
   if (sessionType === 'side_query') {
-    return `侧栏提问 #${num} (${shortCode})`;
+    return `侧边对话 #${num} (${shortCode})`;
   }
   return `隐私会话 #${num} · ${shortCode}`;
 }

@@ -22,6 +22,7 @@ interface Props {
   onSelectSession?: (id: string) => void;
   onFollowHost?: () => void;
   onOpenSession: (id: string) => void;
+  onOpenLimitSettings?: () => void;
 }
 
 export default function ContextMonitorCard({
@@ -33,7 +34,8 @@ export default function ContextMonitorCard({
   followHost = true,
   onSelectSession,
   onFollowHost,
-  onOpenSession
+  onOpenSession,
+  onOpenLimitSettings
 }: Props) {
   const [selectedId, setSelectedId] = useState<string>('');
 
@@ -94,12 +96,14 @@ export default function ContextMonitorCard({
           )}
         </div>
 
-        <div
-          className={`limit-pill ${contextConfig?.cloudOverrideBypassed ? 'bypassed' : ''}`}
+        <button
+          type="button"
+          className={`limit-pill clickable ${contextConfig?.cloudOverrideBypassed ? 'bypassed' : ''}`}
+          onClick={onOpenLimitSettings}
           title={
             contextConfig?.detected
-              ? `实测 language_server 上限: ${contextConfig.effectiveLimit.toLocaleString()} tokens (${contextConfig.cloudOverrideBypassed ? '云端 Mendel 覆盖已绕过' : '云端默认模式'})`
-              : '未检测到本地 language_server 二进制，采用默认 256K 基线'
+              ? `实测 language_server 上限: ${contextConfig.effectiveLimit.toLocaleString()} tokens（点击修改上下文上限）`
+              : '未检测到本地 language_server 二进制，采用默认 256K 基线（点击打开上下文上限设置）'
           }
         >
           {contextConfig?.cloudOverrideBypassed ? (
@@ -108,7 +112,7 @@ export default function ContextMonitorCard({
             <AlertTriangle size={12} />
           )}
           <span>上限 {contextConfig?.label || '256K'}</span>
-        </div>
+        </button>
       </div>
 
       {!current ? (
@@ -177,6 +181,7 @@ export default function ContextMonitorCard({
                   {formatCompactTokens(used)}
                 </span>
                 <span className="ctx-denom">/ {formatCompactTokens(limit)}</span>
+                <span className={`ctx-pct-badge ${health}`}>{usedPct.toFixed(1)}%</span>
               </div>
             </div>
 
@@ -186,7 +191,7 @@ export default function ContextMonitorCard({
                 <strong className="mono" title={`${remaining.toLocaleString()} tokens`}>
                   {formatCompactTokens(remaining)}
                 </strong>
-                <span className={`ctx-pct-badge ${health}`}>{usedPct.toFixed(1)}%</span>
+                <span className="ctx-denom">({Math.max(0, 100 - usedPct).toFixed(1)}%)</span>
               </div>
             </div>
           </div>
@@ -243,7 +248,9 @@ export default function ContextMonitorCard({
                   className="model-dot"
                   style={{ backgroundColor: getModelColor(current.latestModel) }}
                 />
-                <span className="mono ctx-model-base">{currentModelParts?.base}</span>
+                <span className="mono ctx-model-base" title={currentModelParts?.base}>
+                  {currentModelParts?.base}
+                </span>
                 {currentModelParts?.tier && (
                   <span className={`tier-pill ${currentModelParts.tone}`}>
                     {currentModelParts.tier}
@@ -253,10 +260,20 @@ export default function ContextMonitorCard({
             </div>
 
             <div className="ctx-mini-stat ctx-stat-cost">
-              <span className="ctx-micro-label">本会话费用 / 步数</span>
-              <strong className="mono" style={{ color: 'var(--cost)' }}>
-                {formatUsd(current.estimatedCostUsd)}
-                <span className="ctx-sub-calls"> · {current.totalCalls}步</span>
+              <span className="ctx-micro-label">
+                {current.childCount > 0 ? '合并费用 / 总步数' : '本会话费用 / 步数'}
+              </span>
+              <strong
+                className="mono"
+                style={{ color: 'var(--cost)' }}
+                title={
+                  current.childCount > 0
+                    ? `主会话 ${formatUsd(current.estimatedCostUsd)} (${current.totalCalls}步) + 派生会话 ${formatUsd(Math.max(0, (current.combinedCostUsd ?? current.estimatedCostUsd) - current.estimatedCostUsd))}`
+                    : undefined
+                }
+              >
+                {formatUsd(current.combinedCostUsd ?? current.estimatedCostUsd)}
+                <span className="ctx-sub-calls"> · {current.combinedCalls ?? current.totalCalls}步</span>
               </strong>
             </div>
           </div>
@@ -264,7 +281,17 @@ export default function ContextMonitorCard({
           {current.childCount > 0 && (
             <div className="ctx-child-note">
               <Layers size={12} />
-              <span>该主会话已派生 {current.childCount} 个子智能体，点击「波形详情」查看合并账单</span>
+              <span>
+                含{' '}
+                {[
+                  current.derivedCounts?.subagent ? `${current.derivedCounts.subagent} 子代理` : '',
+                  current.derivedCounts?.workflow ? `${current.derivedCounts.workflow} 工作流` : '',
+                  current.derivedCounts?.side_query ? `${current.derivedCounts.side_query} 侧边对话` : ''
+                ]
+                  .filter(Boolean)
+                  .join(' · ') || `${current.childCount} 派生会话`}
+                {' '}· 主会话 {formatUsd(current.estimatedCostUsd)}
+              </span>
             </div>
           )}
         </div>

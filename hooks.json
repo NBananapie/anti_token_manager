@@ -9,6 +9,7 @@
     ]
   },
   "budget-tool-gate": {
+    "enabled": false,
     "PreToolUse": [
       {
         "matcher": "*",
@@ -23,6 +24,7 @@
     ]
   },
   "tool-bloat-tracer": {
+    "enabled": false,
     "PostToolUse": [
       {
         "matcher": "*",

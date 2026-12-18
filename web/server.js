@@ -1,6 +1,8 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
+import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   loadGuardSettings,
@@ -19,6 +21,7 @@ import {
   getSessionsList,
   getTodayTotalCostUsd,
   getWorkspaceBreakdown,
+  invalidateContextLimitCache,
   invalidateMasterIndexCache,
   markSessionDirty,
   markSummariesDirty,
@@ -33,6 +36,134 @@ const PORT = Number(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT || process.env.PORT
 const PUBLIC_DIR = fs.existsSync(path.join(__dirname, 'dist'))
   ? path.join(__dirname, 'dist')
   : path.join(__dirname, 'public');
+const MANAGE_LIMIT_SCRIPT = path.resolve(__dirname, '..', 'scripts', 'manage_token_limit.py');
+const ALLOWED_LIMIT_KEYS = new Set(['128k', '256k', '320k', '384k', '512k', '768k', '840k', '1m']);
+let contextPatchInFlight = false;
+
+function getExpectedSidecarToken() {
+  return (
+    process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN ||
+    process.env.ANTIGRAVITY_SIDECAR_TOKEN ||
+    ''
+  ).trim();
+}
+
+function isLoopbackHostHeader(hostHeader) {
+  if (!hostHeader || typeof hostHeader !== 'string') return false;
+  try {
+    const parsed = new URL(`http://${hostHeader.trim()}`);
+    return (
+      parsed.hostname === '127.0.0.1' ||
+      parsed.hostname === 'localhost' ||
+      parsed.hostname === '[::1]'
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isTrustedOriginHeader(origin, req, { isPreflight = false } = {}) {
+  if (!origin) return true;
+  const expectedSidecarToken = getExpectedSidecarToken();
+  if (origin === 'null') {
+    if (!expectedSidecarToken) return false;
+    if (isPreflight) {
+      const reqHeaders = String(req.headers['access-control-request-headers'] || '').toLowerCase();
+      return reqHeaders.includes('x-sidecar-token');
+    }
+    const gotSidecarToken = typeof req.headers['x-sidecar-token'] === 'string'
+      ? req.headers['x-sidecar-token'].trim()
+      : '';
+    return gotSidecarToken === expectedSidecarToken;
+  }
+  try {
+    const parsed = new URL(origin);
+    if (
+      parsed.protocol === 'plugin:' ||
+      parsed.protocol === 'vscode-webview:' ||
+      parsed.protocol === 'vscode-file:'
+    ) {
+      return true;
+    }
+    if (
+      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '[::1]')
+    ) {
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
+function isAuthorizedLocalMutation(req) {
+  if (!isLoopbackHostHeader(req.headers.host)) return false;
+  const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+  if (!isTrustedOriginHeader(origin, req, { isPreflight: false })) return false;
+  const expectedSidecarToken = getExpectedSidecarToken();
+  if (expectedSidecarToken && origin === 'null') {
+    const gotSidecarToken = typeof req.headers['x-sidecar-token'] === 'string'
+      ? req.headers['x-sidecar-token'].trim()
+      : '';
+    if (gotSidecarToken !== expectedSidecarToken) return false;
+  }
+  return req.headers['x-antigravity-client'] === '1';
+}
+
+function runManageTokenLimitScript(scriptArgs) {
+  const candidates = process.platform === 'win32'
+    ? [
+        { cmd: 'python', prefix: [] },
+        { cmd: 'py', prefix: ['-3'] },
+        { cmd: 'python3', prefix: [] }
+      ]
+    : [
+        { cmd: 'python3', prefix: [] },
+        { cmd: 'python', prefix: [] }
+      ];
+
+  const env = {
+    ...process.env,
+    PYTHONUTF8: '1',
+    PYTHONIOENCODING: 'utf-8'
+  };
+
+  return new Promise((resolve, reject) => {
+    let idx = 0;
+    const tryNext = () => {
+      if (idx >= candidates.length) {
+        reject(new Error('未找到可用的 Python 3 解释器（python / python3）'));
+        return;
+      }
+      const { cmd, prefix } = candidates[idx++];
+      execFile(
+        cmd,
+        [...prefix, MANAGE_LIMIT_SCRIPT, ...scriptArgs],
+        {
+          env,
+          windowsHide: true,
+          timeout: 30000,
+          maxBuffer: 2 * 1024 * 1024
+        },
+        (err, stdout, stderr) => {
+          if (err && err.code === 'ENOENT') {
+            tryNext();
+            return;
+          }
+          if (err) {
+            const detail = (stderr || stdout || err.message || '').toString().trim();
+            reject(new Error(detail || '执行 manage_token_limit.py 失败'));
+            return;
+          }
+          resolve({
+            stdout: (stdout || '').toString(),
+            stderr: (stderr || '').toString()
+          });
+        }
+      );
+    };
+    tryNext();
+  });
+}
 
 function loadSidecarPreloadJs() {
   const candidates = [
@@ -182,11 +313,24 @@ try {
 }
 
 function sendJson(res, statusCode, payload) {
+  const jsonBuf = Buffer.from(JSON.stringify(payload), 'utf8');
+  const acceptEnc = res.req?.headers?.['accept-encoding'] || '';
+  if (jsonBuf.length >= 4096 && typeof acceptEnc === 'string' && acceptEnc.includes('gzip')) {
+    const gz = zlib.gzipSync(jsonBuf, { level: 1 });
+    res.writeHead(statusCode, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Encoding': 'gzip',
+      'Vary': 'Accept-Encoding',
+      'Cache-Control': 'no-store'
+    });
+    res.end(gz);
+    return;
+  }
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store'
   });
-  res.end(JSON.stringify(payload));
+  res.end(jsonBuf);
 }
 
 function readJsonBody(req, maxBytes = 65536) {
@@ -246,12 +390,27 @@ const MIME_TYPES = {
 const server = http.createServer((req, res) => {
   const urlObj = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
   const pathname = urlObj.pathname;
+  const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+  const isPreflight = req.method === 'OPTIONS';
+  const originTrusted = isTrustedOriginHeader(reqOrigin, req, { isPreflight });
 
-  res.setHeader('Access-Control-Allow-Origin', '*');
+  if (!reqOrigin) {
+    if (isLoopbackHostHeader(req.headers.host)) {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+    }
+  } else if (originTrusted) {
+    res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+    res.setHeader('Vary', 'Origin');
+  }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Sidecar-Token');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Sidecar-Token, X-Antigravity-Client');
 
-  if (req.method === 'OPTIONS') {
+  if (isPreflight) {
+    if (reqOrigin && !originTrusted) {
+      res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Forbidden origin');
+      return;
+    }
     res.writeHead(204);
     res.end();
     return;
@@ -388,6 +547,10 @@ const server = http.createServer((req, res) => {
       return;
     }
     if (req.method === 'POST') {
+      if (!originTrusted) {
+        sendJson(res, 403, { error: '拒绝跨源写入请求' });
+        return;
+      }
       readJsonBody(req)
         .then((body) => {
           const saved = saveGuardSettings(body);
@@ -395,6 +558,89 @@ const server = http.createServer((req, res) => {
         })
         .catch((err) => {
           sendJson(res, 400, { error: err instanceof Error ? err.message : 'Invalid JSON' });
+        });
+      return;
+    }
+  }
+
+  // API: Language Server Context Limit Patch & Restore (local trusted client only)
+  if (pathname === '/api/context-limit') {
+    if (req.method === 'GET') {
+      sendJson(res, 200, {
+        contextConfig: getContextLimitConfig({ force: urlObj.searchParams.get('force') === '1' }),
+        settings: loadGuardSettings()
+      });
+      return;
+    }
+    if (req.method === 'POST') {
+      if (!isAuthorizedLocalMutation(req)) {
+        sendJson(res, 403, { ok: false, error: '拒绝未授权或跨源的本地二进制修改请求' });
+        return;
+      }
+      if (contextPatchInFlight) {
+        sendJson(res, 409, { ok: false, error: '正在执行上下文上限写入，请稍候' });
+        return;
+      }
+      if (!fs.existsSync(MANAGE_LIMIT_SCRIPT)) {
+        sendJson(res, 500, { ok: false, error: '未找到内置 manage_token_limit.py 脚本' });
+        return;
+      }
+
+      contextPatchInFlight = true;
+      readJsonBody(req)
+        .then(async (body) => {
+          if (!body || body.confirmed !== true) {
+            sendJson(res, 400, { ok: false, error: '需明确确认后方可执行 language_server 上限修改' });
+            return;
+          }
+          const action = typeof body.action === 'string' ? body.action.trim().toLowerCase() : '';
+          let scriptArgs = [];
+          if (action === 'restore') {
+            scriptArgs = ['--restore'];
+          } else if (action === 'set') {
+            const rawLimit = typeof body.limit === 'string' ? body.limit.trim().toLowerCase() : '';
+            if (!ALLOWED_LIMIT_KEYS.has(rawLimit)) {
+              sendJson(res, 400, { ok: false, error: `不支持的上下文上限档位: ${rawLimit || '(空)'}` });
+              return;
+            }
+            scriptArgs = ['--set', rawLimit, '--model', 'all'];
+          } else {
+            sendJson(res, 400, { ok: false, error: '无效的操作类型，仅支持 set 或 restore' });
+            return;
+          }
+
+          if (process.env.ANTIGRAVITY_LS_BINARY_PATH && process.env.ANTIGRAVITY_LS_BINARY_PATH.trim()) {
+            const customTarget = path.resolve(process.env.ANTIGRAVITY_LS_BINARY_PATH.trim());
+            scriptArgs.push('--target', customTarget, '--backup', `${customTarget}.backup_128k`);
+          }
+
+          try {
+            const { stdout } = await runManageTokenLimitScript(scriptArgs);
+            const freshConfig = invalidateContextLimitCache();
+            const savedSettings = saveGuardSettings({
+              expectedContextLimit: action === 'restore' ? null : freshConfig.effectiveLimit
+            });
+            broadcastUpdate();
+            sendJson(res, 200, {
+              ok: true,
+              action,
+              restartRequired: true,
+              contextConfig: freshConfig,
+              settings: savedSettings,
+              output: stdout.trim()
+            });
+          } catch (err) {
+            sendJson(res, 500, {
+              ok: false,
+              error: err instanceof Error ? err.message : '修改上下文上限失败'
+            });
+          }
+        })
+        .catch((err) => {
+          sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : 'Invalid JSON' });
+        })
+        .finally(() => {
+          contextPatchInFlight = false;
         });
       return;
     }

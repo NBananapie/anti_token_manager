@@ -14,6 +14,14 @@ interface Props {
   onRefresh: () => void;
 }
 
+function summarizePoolModels(desc: string): string {
+  const cleaned = desc.replace(/^Models within this group:\s*/i, '').trim();
+  if (!cleaned) return '';
+  const items = cleaned.split(',').map((s) => s.trim()).filter(Boolean);
+  if (items.length <= 2) return items.join(' · ');
+  return `${items.slice(0, 2).join(' · ')} 等 ${items.length} 款`;
+}
+
 function getPoolDotColor(poolKey: string): string {
   if (poolKey === 'gemini') return '#2563eb';
   if (poolKey === 'argon') return '#4f46e5';
@@ -157,7 +165,7 @@ export default function QuotaPanel({
         <div className="panel-title-wrap">
           <h2 className="panel-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
             <BatteryCharging size={15} />
-            <span>{compact ? '配额余量 (5h / 周)' : '账户模型池真实配额余量（5h 滚动 / 周额度）'}</span>
+            <span>{compact ? '配额余量' : '账户模型池配额余量'}</span>
             {quota.planName && <span className="quota-plan-pill">{quota.planName}</span>}
             {quota.status === 'stale' && (
               <span className="quota-stale-pill" title={quota.error || '最近刷新失败，显示缓存值'}>
@@ -167,21 +175,10 @@ export default function QuotaPanel({
           </h2>
           {!compact && (
             <span className="panel-meta">
-              纯只读本机接口探测 · 更新于 {fetchedLabel}
+              更新于 {fetchedLabel}
             </span>
           )}
         </div>
-
-        <button
-          type="button"
-          className="btn-ghost quota-refresh-btn"
-          onClick={onRefresh}
-          disabled={refreshing}
-          title={`手动刷新配额（上次更新 ${fetchedLabel}）`}
-        >
-          <RefreshCw size={12} className={refreshing ? 'spin' : ''} />
-          <span>{compact ? '刷新' : '刷新配额'}</span>
-        </button>
       </div>
 
       <div className="quota-groups-grid">
@@ -197,8 +194,8 @@ export default function QuotaPanel({
                 <span className="quota-group-name">{group.name}</span>
               </div>
               {!compact && group.description && (
-                <span className="quota-group-desc" title={group.description}>
-                  {group.description.replace(/^Models within this group:\s*/i, '')}
+                <span className="quota-group-desc" title={group.description.replace(/^Models within this group:\s*/i, '')}>
+                  {summarizePoolModels(group.description)}
                 </span>
               )}
             </div>

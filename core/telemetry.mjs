@@ -424,7 +424,7 @@ export function detectSessionCacheAnomalies(
 }
 
 // --- Read-Only Language Server Context Limit Detection (Cached by mtime + disk snapshot) ---
-const CONTEXT_LIMIT_CACHE_SCHEMA_VERSION = 2;
+const CONTEXT_LIMIT_CACHE_SCHEMA_VERSION = 3;
 const SAME_MODEL_LIMIT_PREFIX =
   '"CASCADE_USE_EXPERIMENT_CHECKPOINTER": "{\\n    \\"strategy\\": \\"CHECKPOINT_STRATEGY_SAME_MODEL\\",\\n    \\"max_token_limit\\"';
 
@@ -442,6 +442,10 @@ function readJsonProfileLimit(buf, placeholderKey) {
 }
 
 export function findLanguageServerBinary() {
+  if (process.env.ANTIGRAVITY_LS_BINARY_PATH && process.env.ANTIGRAVITY_LS_BINARY_PATH.trim()) {
+    const customPath = path.resolve(process.env.ANTIGRAVITY_LS_BINARY_PATH.trim());
+    return fs.existsSync(customPath) ? customPath : null;
+  }
   if (process.platform === 'win32') {
     const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
     const programFiles = process.env.ProgramFiles || 'C:\\Program Files';
@@ -467,7 +471,7 @@ export function formatLimitLabel(limit) {
   return `${Math.round(limit / 1000)}K`;
 }
 
-export function getContextLimitConfig() {
+export function getContextLimitConfig({ force = false } = {}) {
   const defaultCfg = {
     detected: false,
     effectiveLimit: 256000,
@@ -483,14 +487,16 @@ export function getContextLimitConfig() {
     const stat = fs.statSync(binPath);
     const mtimeRounded = Math.round(stat.mtimeMs);
     if (
+      !force &&
       cachedContextConfig &&
+      cachedContextConfig.binaryPath === binPath &&
       cachedBinaryMtime === stat.mtimeMs &&
       cachedBinarySize === stat.size
     ) {
       return cachedContextConfig;
     }
 
-    const diskCached = loadJsonState('context-limit-cache.json', null);
+    const diskCached = force ? null : loadJsonState('context-limit-cache.json', null);
     if (
       diskCached &&
       diskCached.schemaVersion === CONTEXT_LIMIT_CACHE_SCHEMA_VERSION &&
@@ -908,7 +914,14 @@ function parseGenMetadataBlob(buf) {
             if ((st.val >> 3) === 1) k = sVal;
             if ((st.val >> 3) === 2) v = sVal;
           }
-          if (k) metadataMap[k] = v;
+          if (
+            k === 'last_step_index' ||
+            k === 'model_enum' ||
+            k === 'request_id' ||
+            (k === 'used_claude' && v === 'true')
+          ) {
+            metadataMap[k] = v;
+          }
         } else if (field === 4) {
           let p4 = 0;
           while (p4 < sub.length) {
@@ -981,18 +994,62 @@ function parseGenMetadataBlob(buf) {
   }
 }
 
+function parseParentReferenceBlob(buf) {
+  if (!buf || !buf.length) return null;
+  try {
+    let pos = 0;
+    let parentTrajectoryId = '';
+    let forkStepIndex = -1;
+    let parentCascadeId = '';
+    while (pos < buf.length) {
+      const t = readVarint(buf, pos);
+      if (t.error) break;
+      pos = t.pos;
+      const field = t.val >> 3;
+      const wire = t.val & 7;
+      if (wire === 0) {
+        const v = readVarint(buf, pos);
+        if (v.error) break;
+        pos = v.pos;
+        if (field === 2) forkStepIndex = v.val;
+      } else if (wire === 2) {
+        const l = readVarint(buf, pos);
+        if (l.error) break;
+        const sub = buf.subarray(l.pos, l.pos + l.val);
+        pos = l.pos + l.val;
+        if (field === 1) parentTrajectoryId = sub.toString('utf8');
+        else if (field === 6) parentCascadeId = sub.toString('utf8');
+      } else if (wire === 1) pos += 8;
+      else if (wire === 5) pos += 4;
+      else break;
+    }
+    return { parentTrajectoryId, forkStepIndex, parentCascadeId };
+  } catch {
+    return null;
+  }
+}
+
 // In-memory cache for parsed sessions, light rollups, session info, window stats, and transcript tool traces
 const SESSION_CACHE_MAX = 80;
 const SESSION_INFO_CACHE_MAX = 1500;
 const WINDOW_STATS_CACHE_MAX = 12;
 const ROLLUP_CACHE_FILENAME = 'session-rollup-cache-v1.json';
-const ROLLUP_SCHEMA_VERSION = 4;
+const ROLLUP_SCHEMA_VERSION = 5;
 
 const sessionCache = new Map();
 const sessionInfoCache = new Map();
 const transcriptTraceCache = new Map();
 const rollupCache = new Map();
 const windowStatsCache = new Map();
+const brainParentScanCache = new Map();
+
+export function invalidateContextLimitCache() {
+  cachedContextConfig = null;
+  cachedBinaryMtime = 0;
+  cachedBinarySize = 0;
+  windowStatsCache.clear();
+  return getContextLimitConfig({ force: true });
+}
 
 let rollupDiskLoaded = false;
 let rollupCacheDirty = false;
@@ -1002,8 +1059,12 @@ let masterIndexCache = null;
 let masterVersion = 0;
 let masterNeedsFullRebuild = true;
 let summariesDirty = true;
+let brainHierarchyDirty = true;
 const dirtySessionIds = new Set();
 let cachedSummaryMap = new Map();
+let cachedConvParentsMap = new Map();
+let cachedWorkflowChildMap = new Map();
+let cachedSubagentChildMap = new Map();
 
 function setSessionCache(conversationId, entry) {
   if (sessionCache.has(conversationId)) {
@@ -1232,6 +1293,7 @@ function parseTranscriptStepAttribution(conversationId) {
 export function invalidateMasterIndexCache() {
   masterNeedsFullRebuild = true;
   summariesDirty = true;
+  brainHierarchyDirty = true;
   masterIndexCache = null;
   windowStatsCache.clear();
 }
@@ -1240,6 +1302,7 @@ export function markSessionDirty(conversationId) {
   if (!conversationId || /[\\/:\0]/.test(conversationId)) return;
   dirtySessionIds.add(conversationId);
   sessionInfoCache.delete(conversationId);
+  brainParentScanCache.delete(conversationId);
   windowStatsCache.clear();
 }
 
@@ -1290,6 +1353,7 @@ export function getSessionModelStats(conversationId, cacheFullDetail = true) {
     let genRows = [];
     let plannerSteps = [];
     let rawCheckpoints = [];
+    let rawParentRefs = [];
     try {
       genRows = db.prepare('SELECT idx, data FROM gen_metadata ORDER BY idx ASC').all();
     } catch {}
@@ -1297,15 +1361,34 @@ export function getSessionModelStats(conversationId, cacheFullDetail = true) {
       plannerSteps = db.prepare('SELECT idx, metadata FROM steps WHERE step_type = 15 AND metadata IS NOT NULL ORDER BY idx ASC').all();
       rawCheckpoints = db.prepare('SELECT idx, metadata FROM steps WHERE step_type = 23 ORDER BY idx ASC').all();
     } catch {}
+    try {
+      rawParentRefs = db.prepare('SELECT idx, data FROM parent_references ORDER BY idx ASC').all();
+    } catch {}
     db.close();
 
+    let forkParentId = '';
+    let forkStepIndex = -1;
+    for (const prRow of rawParentRefs) {
+      if (!prRow?.data) continue;
+      const pr = parseParentReferenceBlob(Buffer.from(prRow.data));
+      if (pr && pr.parentCascadeId && pr.parentCascadeId !== conversationId) {
+        forkParentId = pr.parentCascadeId;
+        if (typeof pr.forkStepIndex === 'number' && pr.forkStepIndex > forkStepIndex) {
+          forkStepIndex = pr.forkStepIndex;
+        }
+      }
+    }
+    const hasForkCutoff = Boolean(forkParentId && forkStepIndex >= 0);
+
     const botToStep = new Map();
+    const stepByIdx = new Map();
     const parsedSteps = [];
     for (const s of plannerSteps) {
       const sp = parseStepMetadataBlob(Buffer.from(s.metadata));
       if (!sp) continue;
       const entry = { stepIndex: s.idx, ...sp };
       parsedSteps.push(entry);
+      stepByIdx.set(s.idx, entry);
       if (sp.botId) {
         botToStep.set(sp.botId, entry);
       }
@@ -1325,6 +1408,7 @@ export function getSessionModelStats(conversationId, cacheFullDetail = true) {
     let currentContextTokens = 0;
     let firstTimestampMs = null;
     let lastTimestampMs = null;
+    let lazyTranscriptAttr;
     const sessionAcc = createSpeedAcc();
 
     for (let i = 0; i < genRows.length; i++) {
@@ -1336,7 +1420,7 @@ export function getSessionModelStats(conversationId, cacheFullDetail = true) {
       if (!linkedStep && parsed.metadataMap?.last_step_index) {
         const targetIdx = Number(parsed.metadataMap.last_step_index);
         if (!Number.isNaN(targetIdx)) {
-          linkedStep = parsedSteps.find(ps => ps.stepIndex === targetIdx) || null;
+          linkedStep = stepByIdx.get(targetIdx) || null;
         }
       }
       if (!linkedStep && parsedSteps[i]) {
@@ -1345,13 +1429,17 @@ export function getSessionModelStats(conversationId, cacheFullDetail = true) {
 
       const stepIndex = linkedStep ? linkedStep.stepIndex : (Number(parsed.metadataMap?.last_step_index) || r.idx);
       if (linkedStep) matchedStepIndices.add(linkedStep.stepIndex);
+      if (hasForkCutoff && stepIndex <= forkStepIndex) continue;
+
       const effEnum = linkedStep?.stepEnum ?? parsed.modelEnum ?? null;
       let { model: resolvedModel, tier: modelTier } = resolveModelWithTier(parsed.model, effEnum);
       // Automatic future-proof tier fallback: if a brand-new cloud modelEnum lacks a static tier entry,
       // recover exact tier suffix from the session's transcript.jsonl PLANNER_RESPONSE.model field.
       if (!modelTier && stepIndex != null) {
-        const tAttr = parseTranscriptStepAttribution(conversationId);
-        const tModel = tAttr?.plannerModelByStep?.get(stepIndex);
+        if (lazyTranscriptAttr === undefined) {
+          lazyTranscriptAttr = parseTranscriptStepAttribution(conversationId);
+        }
+        const tModel = lazyTranscriptAttr?.plannerModelByStep?.get(stepIndex);
         if (tModel) {
           const fromTranscript = resolveModelWithTier(tModel, effEnum);
           if (fromTranscript.tier) {
@@ -1414,6 +1502,7 @@ export function getSessionModelStats(conversationId, cacheFullDetail = true) {
     const lastKnownModel = generations.length > 0 ? generations[generations.length - 1].model : 'unknown';
     for (const ps of parsedSteps) {
       if (matchedStepIndices.has(ps.stepIndex)) continue;
+      if (hasForkCutoff && ps.stepIndex <= forkStepIndex) continue;
       const psTok = (ps.inputTokens || 0) + (ps.cacheReadTokens || 0) + (ps.outputTokens || 0);
       if (psTok <= 0) continue;
 
@@ -1485,22 +1574,34 @@ export function getSessionModelStats(conversationId, cacheFullDetail = true) {
     }
     generations.sort((a, b) => a.stepIndex - b.stepIndex || a.idx - b.idx);
 
-    const sortedGensByStep = [...generations].sort((a, b) => a.stepIndex - b.stepIndex || a.idx - b.idx);
     const checkpoints = [];
     let billedCheckpointCount = 0;
 
     for (let cIdx = 0; cIdx < rawCheckpoints.length; cIdx++) {
       const cp = rawCheckpoints[cIdx];
-      const cpMeta = cp.metadata ? parseStepMetadataBlob(Buffer.from(cp.metadata)) : null;
       const cpStep = cp.idx;
+      if (hasForkCutoff && cpStep <= forkStepIndex) continue;
+      const cpMeta = cp.metadata ? parseStepMetadataBlob(Buffer.from(cp.metadata)) : null;
 
+      // Binary search first generation with stepIndex >= cpStep
+      let lo = 0;
+      let hi = generations.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (generations[mid].stepIndex < cpStep) lo = mid + 1;
+        else hi = mid;
+      }
       let beforeTurn = null;
+      for (let bi = lo - 1; bi >= 0; bi--) {
+        if (generations[bi].contextTokens > 0) {
+          beforeTurn = generations[bi];
+          break;
+        }
+      }
       let afterTurn = null;
-      for (const g of sortedGensByStep) {
-        if (g.stepIndex < cpStep && g.contextTokens > 0) {
-          beforeTurn = g;
-        } else if (g.stepIndex > cpStep && g.contextTokens > 0 && !afterTurn) {
-          afterTurn = g;
+      for (let ai = lo; ai < generations.length; ai++) {
+        if (generations[ai].stepIndex > cpStep && generations[ai].contextTokens > 0) {
+          afterTurn = generations[ai];
           break;
         }
       }
@@ -1544,7 +1645,7 @@ export function getSessionModelStats(conversationId, cacheFullDetail = true) {
       }
 
       checkpoints.push({
-        index: cIdx + 1,
+        index: checkpoints.length + 1,
         stepIndex: cpStep,
         timestampMs: tsMs,
         beforeStepIndex: beforeTurn ? beforeTurn.stepIndex : null,
@@ -1575,6 +1676,8 @@ export function getSessionModelStats(conversationId, cacheFullDetail = true) {
     const result = {
       conversationId,
       mtimeMs: Math.round(stat.mtimeMs),
+      forkParentId,
+      forkStepIndex,
       totalCalls: generations.length + billedCheckpointCount,
       latestModel,
       modelCounts,
@@ -1778,6 +1881,8 @@ function buildSessionRollupFromDetail(detail) {
   return {
     conversationId: detail.conversationId,
     mtimeMs: detail.mtimeMs,
+    forkParentId: detail.forkParentId || '',
+    forkStepIndex: typeof detail.forkStepIndex === 'number' ? detail.forkStepIndex : -1,
     generationCount: gens.length,
     totalCalls: detail.totalCalls,
     latestModel: detail.latestModel,
@@ -1906,7 +2011,10 @@ export function getSingleSessionWatermark(conversationId) {
 }
 
 export function loadAllSummaries() {
-  if (!fs.existsSync(SUMMARIES_DB_PATH)) return [];
+  if (!fs.existsSync(SUMMARIES_DB_PATH)) {
+    cachedConvParentsMap = new Map();
+    return [];
+  }
   try {
     const db = new DatabaseSync(SUMMARIES_DB_PATH, { open: true, readOnly: true });
     const rows = db.prepare(`
@@ -1914,12 +2022,184 @@ export function loadAllSummaries() {
       FROM conversation_summaries
       ORDER BY last_modified_time DESC
     `).all();
+    const nextParents = new Map();
+    try {
+      const cpRows = db.prepare('SELECT conversation_id, parent_id FROM conversation_parents').all();
+      for (const cp of cpRows) {
+        if (cp.conversation_id && cp.parent_id && cp.conversation_id !== cp.parent_id) {
+          nextParents.set(cp.conversation_id, cp.parent_id);
+        }
+      }
+    } catch {}
     db.close();
+    cachedConvParentsMap = nextParents;
     return rows;
   } catch (err) {
     console.error('Error loading summaries:', err.message);
     return [];
   }
+}
+
+const WORKFLOW_AGENT_LOG_RE =
+  /\[agent:([^\]]+)\]\s*([^:\r\n]*?):\s*\w+\s*\(([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\)/gi;
+
+function scanSingleBrainParentDir(parentId) {
+  const sysDir = path.join(BASE_DIR, 'brain', parentId, '.system_generated');
+  const tasksDir = path.join(sysDir, 'tasks');
+  const saDir = path.join(sysDir, 'subagents');
+
+  let tasksSig = '';
+  let saSig = '';
+  let taskFiles = [];
+  let saFiles = [];
+
+  try {
+    const tStat = fs.statSync(tasksDir);
+    if (tStat.isDirectory()) {
+      taskFiles = fs.readdirSync(tasksDir).filter(f => f.endsWith('.log'));
+      let maxTaskMtime = tStat.mtimeMs;
+      let totalTaskSize = 0;
+      for (const tf of taskFiles) {
+        try {
+          const st = fs.statSync(path.join(tasksDir, tf));
+          if (st.mtimeMs > maxTaskMtime) maxTaskMtime = st.mtimeMs;
+          totalTaskSize += st.size;
+        } catch {}
+      }
+      tasksSig = `${taskFiles.length}:${Math.round(maxTaskMtime)}:${totalTaskSize}`;
+    }
+  } catch {}
+
+  try {
+    const sStat = fs.statSync(saDir);
+    if (sStat.isDirectory()) {
+      saFiles = fs.readdirSync(saDir).filter(f => f.endsWith('.json'));
+      saSig = `${saFiles.length}:${Math.round(sStat.mtimeMs)}`;
+    }
+  } catch {}
+
+  const prev = brainParentScanCache.get(parentId);
+  if (prev && prev.tasksSig === tasksSig && prev.saSig === saSig) {
+    return prev;
+  }
+
+  const wfLinks = [];
+  for (const tf of taskFiles) {
+    try {
+      const content = fs.readFileSync(path.join(tasksDir, tf), 'utf8');
+      if (!content.includes('[agent:')) continue;
+      WORKFLOW_AGENT_LOG_RE.lastIndex = 0;
+      let m;
+      while ((m = WORKFLOW_AGENT_LOG_RE.exec(content)) !== null) {
+        const childId = m[3];
+        if (childId && childId !== parentId) {
+          wfLinks.push({
+            childId,
+            parentId,
+            agentName: (m[1] || '').trim() || 'workflow',
+            label: (m[2] || '').trim()
+          });
+        }
+      }
+    } catch {}
+  }
+
+  const saLinks = [];
+  for (const sf of saFiles) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(path.join(saDir, sf), 'utf8'));
+      const childId = (raw?.conversationId || sf.slice(0, -5) || '').trim();
+      if (childId && childId !== parentId) {
+        saLinks.push({
+          childId,
+          parentId,
+          agentName: (raw?.subagentDescriptor?.typeName || '').trim() || 'subagent',
+          role: (raw?.subagentDescriptor?.role || '').trim()
+        });
+      }
+    } catch {}
+  }
+
+  const entry = {
+    tasksSig,
+    saSig,
+    hasLinksDir: Boolean(tasksSig || saSig),
+    wfLinks,
+    saLinks
+  };
+  brainParentScanCache.set(parentId, entry);
+  return entry;
+}
+
+function refreshBrainHierarchyMaps(allIds) {
+  if (!brainHierarchyDirty && brainParentScanCache.size > 0) {
+    // Fast incremental path: only scan uncached/dirty IDs, known link-bearing parents, and top 8 recent IDs
+    const probeSet = new Set();
+    for (const id of allIds) {
+      if (!brainParentScanCache.has(id)) probeSet.add(id);
+    }
+    for (const [pid, prev] of brainParentScanCache.entries()) {
+      if (prev.hasLinksDir) probeSet.add(pid);
+    }
+    for (let i = 0; i < Math.min(8, allIds.length); i++) {
+      probeSet.add(allIds[i]);
+    }
+    let anyChanged = false;
+    for (const pid of probeSet) {
+      const prev = brainParentScanCache.get(pid);
+      const next = scanSingleBrainParentDir(pid);
+      if (!prev || next !== prev) {
+        if (next.wfLinks.length > 0 || next.saLinks.length > 0 || (prev && prev.hasLinksDir)) {
+          anyChanged = true;
+        }
+      }
+    }
+    if (!anyChanged) return false;
+  } else {
+    const brainDir = path.join(BASE_DIR, 'brain');
+    const candidateParents = new Set(allIds);
+    try {
+      if (fs.existsSync(brainDir)) {
+        for (const d of fs.readdirSync(brainDir)) {
+          if (d && !d.startsWith('.')) candidateParents.add(d);
+        }
+      }
+    } catch {}
+
+    for (const pid of candidateParents) {
+      scanSingleBrainParentDir(pid);
+    }
+  }
+
+  const nextWf = new Map();
+  const nextSa = new Map();
+  for (const entry of brainParentScanCache.values()) {
+    for (const w of entry.wfLinks) {
+      nextWf.set(w.childId, w);
+    }
+    for (const s of entry.saLinks) {
+      nextSa.set(s.childId, s);
+    }
+  }
+
+  const changedIds = new Set();
+  for (const [cid, w] of nextWf.entries()) {
+    const old = cachedWorkflowChildMap.get(cid);
+    if (!old || old.parentId !== w.parentId || old.label !== w.label || old.agentName !== w.agentName) {
+      changedIds.add(cid);
+    }
+  }
+  for (const [cid, s] of nextSa.entries()) {
+    const old = cachedSubagentChildMap.get(cid);
+    if (!old || old.parentId !== s.parentId || old.role !== s.role || old.agentName !== s.agentName) {
+      changedIds.add(cid);
+    }
+  }
+
+  cachedWorkflowChildMap = nextWf;
+  cachedSubagentChildMap = nextSa;
+  brainHierarchyDirty = false;
+  return changedIds;
 }
 
 function setSessionInfoCache(id, entry) {
@@ -1932,22 +2212,81 @@ function setSessionInfoCache(id, entry) {
   sessionInfoCache.set(id, entry);
 }
 
-export function resolveSessionInfo(id, summary) {
-  const title = summary?.title?.trim() || '';
-  const agentName = summary?.agent_name || '';
-  const isSubagent = !!agentName;
-  const parentId = summary?.parent_conversation_id || '';
+const SIDE_QUESTION_BOILERPLATE_RE =
+  /^This is a side question from the user\.\s*You MUST answer directly in a single response\.?\s*/i;
 
-  if (title) {
+function cleanExtractedPrompt(rawPrompt) {
+  if (!rawPrompt || typeof rawPrompt !== 'string') return '';
+  let prompt = rawPrompt;
+  const reqMatch = prompt.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/);
+  if (reqMatch) {
+    prompt = reqMatch[1];
+  } else {
+    prompt = prompt.replace(/<[^>]+>/g, '');
+  }
+  prompt = prompt.replace(SIDE_QUESTION_BOILERPLATE_RE, '');
+  prompt = prompt.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+  return prompt;
+}
+
+function findUserPromptInJsonlText(text, minStepIndex = -1) {
+  const lines = text.split('\n');
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || !trimmed.startsWith('{')) continue;
+    try {
+      const obj = JSON.parse(trimmed);
+      if (obj.type !== 'USER_INPUT' || !obj.content) continue;
+      if (minStepIndex >= 0 && typeof obj.step_index === 'number' && obj.step_index <= minStepIndex) {
+        continue;
+      }
+      const prompt = cleanExtractedPrompt(obj.content);
+      if (prompt) return prompt;
+    } catch {}
+  }
+  return '';
+}
+
+export function resolveSessionInfo(id, summary, rollup = null) {
+  const wfLink = cachedWorkflowChildMap.get(id) || null;
+  const saLink = cachedSubagentChildMap.get(id) || null;
+  const cpParentId = cachedConvParentsMap.get(id) || '';
+  const forkParentId = rollup?.forkParentId || '';
+  const forkStepIndex = typeof rollup?.forkStepIndex === 'number' ? rollup.forkStepIndex : -1;
+
+  const rawTitle = summary?.title?.trim() || '';
+  let sessionType = 'main';
+  let agentName = summary?.agent_name || '';
+  let parentId = summary?.parent_conversation_id || '';
+
+  if (wfLink) {
+    sessionType = 'workflow';
+    agentName = wfLink.agentName || agentName || 'workflow';
+    parentId = parentId || wfLink.parentId || cpParentId || forkParentId || '';
+  } else if (agentName || saLink) {
+    sessionType = 'subagent';
+    agentName = agentName || saLink?.agentName || 'subagent';
+    parentId = parentId || saLink?.parentId || cpParentId || forkParentId || '';
+  } else if (forkParentId || cpParentId || !summary) {
+    sessionType = 'side_query';
+    parentId = parentId || cpParentId || forkParentId || '';
+  }
+
+  if (parentId === id) parentId = '';
+  if (sessionType === 'main' && parentId) {
+    sessionType = 'side_query';
+  }
+
+  if (rawTitle) {
     return {
-      title,
-      sessionType: isSubagent ? 'subagent' : 'main',
+      title: rawTitle,
+      sessionType,
       agentName,
       parentId
     };
   }
 
-  const summarySig = `${agentName}|${parentId}|${summary?.preview || ''}`;
+  const summarySig = `${sessionType}|${agentName}|${parentId}|${wfLink?.label || ''}|${saLink?.role || ''}|${forkStepIndex}|${summary?.preview || ''}`;
   const cached = sessionInfoCache.get(id);
   if (
     cached &&
@@ -1967,6 +2306,15 @@ export function resolveSessionInfo(id, summary) {
     return value;
   };
 
+  if (sessionType === 'workflow' && wfLink?.label) {
+    return commit({
+      title: `[工作流 · ${agentName}] ${wfLink.label.slice(0, 60)}`,
+      sessionType: 'workflow',
+      agentName,
+      parentId
+    });
+  }
+
   const pbtxtFile = path.join(ANNOTATIONS_DIR, `${id}.pbtxt`);
   if (fs.existsSync(pbtxtFile)) {
     try {
@@ -1975,7 +2323,7 @@ export function resolveSessionInfo(id, summary) {
       if (m && m[1].trim()) {
         return commit({
           title: m[1].trim(),
-          sessionType: isSubagent ? 'subagent' : 'main',
+          sessionType,
           agentName,
           parentId
         });
@@ -1983,73 +2331,94 @@ export function resolveSessionInfo(id, summary) {
     } catch {}
   }
 
+  const typePrefix =
+    sessionType === 'workflow'
+      ? `[工作流 · ${agentName}] `
+      : sessionType === 'subagent'
+        ? `[子代理 · ${agentName}${saLink?.role ? ` (${saLink.role.slice(0, 22)})` : ''}] `
+        : '';
+
   const transcriptFile = path.join(BASE_DIR, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl');
   if (fs.existsSync(transcriptFile)) {
     try {
+      const stat = fs.statSync(transcriptFile);
       const fd = fs.openSync(transcriptFile, 'r');
-      const buf = Buffer.alloc(16384);
-      const bytesRead = fs.readSync(fd, buf, 0, 16384, 0);
-      fs.closeSync(fd);
-      const text = buf.subarray(0, bytesRead).toString('utf-8');
+      const headLen = Math.min(16384, stat.size);
+      const buf = Buffer.alloc(headLen);
+      const bytesRead = headLen > 0 ? fs.readSync(fd, buf, 0, headLen, 0) : 0;
+      const headText = buf.subarray(0, bytesRead).toString('utf-8');
 
-      if (isSubagent) {
-        const mContent = text.match(/content=([^\n\r]+)/);
+      if (sessionType === 'subagent' || sessionType === 'workflow') {
+        const mContent = headText.match(/content=([^\n\r]+)/);
         if (mContent && mContent[1].trim()) {
           let p = mContent[1].trim();
           p = p.replace(/^[#\*\s]+/, '').replace(/\\n/g, ' ').replace(/\s+/g, ' ');
+          fs.closeSync(fd);
           return commit({
-            title: `[子任务 · ${agentName}] ${p.slice(0, 55)}`,
-            sessionType: 'subagent',
+            title: `${typePrefix}${p.slice(0, 55)}`,
+            sessionType,
             agentName,
             parentId
           });
         }
       }
 
-      const lines = text.split('\n');
-      for (const line of lines) {
-        if (!line.trim()) continue;
-        try {
-          const obj = JSON.parse(line);
-          if (obj.type === 'USER_INPUT' && obj.content) {
-            let prompt = obj.content;
-            const reqMatch = prompt.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/);
-            if (reqMatch) {
-              prompt = reqMatch[1];
-            } else {
-              prompt = prompt.replace(/<[^>]+>/g, '');
-            }
-            prompt = prompt.replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
-            if (prompt) {
-              const prefix = isSubagent ? `[子任务 · ${agentName}] ` : '';
-              return commit({
-                title: `${prefix}${prompt.slice(0, 55)}${prompt.length > 55 ? '...' : ''}`,
-                sessionType: isSubagent ? 'subagent' : 'side_query',
-                agentName,
-                parentId
-              });
-            }
-          }
-        } catch {}
+      const minStep = sessionType === 'side_query' && forkStepIndex >= 0 ? forkStepIndex : -1;
+      let prompt = findUserPromptInJsonlText(headText, minStep);
+      if (!prompt && minStep >= 0 && stat.size > headLen) {
+        const tailLen = Math.min(49152, stat.size);
+        const tailOffset = Math.max(0, stat.size - tailLen);
+        const tailBuf = Buffer.alloc(tailLen);
+        const tailRead = fs.readSync(fd, tailBuf, 0, tailLen, tailOffset);
+        const tailText = tailBuf.subarray(0, tailRead).toString('utf-8');
+        prompt = findUserPromptInJsonlText(tailText, minStep);
+      }
+      fs.closeSync(fd);
+
+      if (prompt) {
+        return commit({
+          title: `${typePrefix}${prompt.slice(0, 55)}${prompt.length > 55 ? '...' : ''}`,
+          sessionType,
+          agentName,
+          parentId
+        });
       }
     } catch {}
   }
 
   if (summary?.preview) {
-    const cleanPrev = summary.preview.replace(/[\r\n]+/g, ' ').trim();
+    const cleanPrev = cleanExtractedPrompt(summary.preview);
     if (cleanPrev) {
       return commit({
-        title: `${isSubagent ? `[子任务 · ${agentName}] ` : ''}${cleanPrev.slice(0, 50)}`,
-        sessionType: isSubagent ? 'subagent' : 'side_query',
+        title: `${typePrefix}${cleanPrev.slice(0, 52)}${cleanPrev.length > 52 ? '...' : ''}`,
+        sessionType,
         agentName,
         parentId
       });
     }
   }
 
+  if (sessionType === 'subagent' && saLink?.role) {
+    return commit({
+      title: `[子代理 · ${agentName}] ${saLink.role}`,
+      sessionType: 'subagent',
+      agentName,
+      parentId
+    });
+  }
+
+  const fallbackTitle =
+    sessionType === 'workflow'
+      ? `[工作流 · ${agentName}] (${id.slice(0, 8)})`
+      : sessionType === 'subagent'
+        ? `[子代理 · ${agentName}] (${id.slice(0, 8)})`
+        : sessionType === 'side_query'
+          ? `侧边对话 (${id.slice(0, 8)})`
+          : `未命名主会话 (${id.slice(0, 8)})`;
+
   return commit({
-    title: isSubagent ? `[子任务 · ${agentName}]` : `后台/侧栏临时对话 (${id.slice(0, 8)})`,
-    sessionType: isSubagent ? 'subagent' : 'side_query',
+    title: fallbackTitle,
+    sessionType,
     agentName,
     parentId
   }, true);
@@ -2121,7 +2490,7 @@ export function parseWorkspaceUris(raw) {
 }
 
 function buildMasterRecord(id, summary, rollup) {
-  const resolved = resolveSessionInfo(id, summary);
+  const resolved = resolveSessionInfo(id, summary, rollup);
   const baseWorkspaces = parseWorkspaceUris(summary?.workspace_uris);
   const lastModifiedIso = summary?.last_modified_time || (rollup ? new Date(rollup.lastTimestampMs).toISOString() : '');
   const lastTs = rollup?.lastTimestampMs || (lastModifiedIso ? new Date(lastModifiedIso).getTime() : 0);
@@ -2144,17 +2513,20 @@ function finalizeMasterIndex(recordMap) {
   const childrenByParent = new Map();
   for (const rec of recordMap.values()) {
     rec.workspaces = rec.baseWorkspaces;
-    if (rec.resolved.parentId) {
-      if (!childrenByParent.has(rec.resolved.parentId)) childrenByParent.set(rec.resolved.parentId, []);
-      childrenByParent.get(rec.resolved.parentId).push(rec.id);
+    const pid = rec.resolved.parentId;
+    if (pid && pid !== rec.id) {
+      if (!childrenByParent.has(pid)) childrenByParent.set(pid, []);
+      childrenByParent.get(pid).push(rec.id);
     }
   }
 
-  // Inherit parent workspace for derived subagents when summary has no workspace_uris
+  // Inherit parent workspace for derived sessions (subagent, workflow, side_query) when own workspace_uris is empty
   for (const rec of recordMap.values()) {
     if (rec.workspaces.keys.length === 0 && rec.resolved.parentId) {
       let curId = rec.resolved.parentId;
-      for (let depth = 0; depth < 5 && curId; depth++) {
+      const seen = new Set([rec.id]);
+      for (let depth = 0; depth < 8 && curId && !seen.has(curId); depth++) {
+        seen.add(curId);
         const parent = recordMap.get(curId);
         if (!parent) break;
         if (parent.baseWorkspaces.keys.length > 0) {
@@ -2164,6 +2536,49 @@ function finalizeMasterIndex(recordMap) {
         curId = parent.resolved.parentId;
       }
     }
+  }
+
+  // Precompute recursive all-time descendant counts & totals per parent session
+  const allTimeCombinedById = new Map();
+  for (const rec of recordMap.values()) {
+    if (!childrenByParent.has(rec.id)) continue;
+    const descIds = collectDescendantIds(rec.id, childrenByParent);
+    if (descIds.length === 0) continue;
+    let subagentCount = 0;
+    let workflowCount = 0;
+    let sideQueryCount = 0;
+    const ownR = rec.rollup;
+    let calls = ownR?.totalCalls || 0;
+    let tokens = ownR ? (ownR.totalInputTokens + ownR.totalCacheReadTokens + ownR.totalOutputTokens) : 0;
+    let costUsd = ownR?.estimatedCostUsd || 0;
+    let compactions = ownR?.compactionCount || 0;
+
+    for (const cid of descIds) {
+      const cr = recordMap.get(cid);
+      if (!cr) continue;
+      if (cr.resolved.sessionType === 'workflow') workflowCount += 1;
+      else if (cr.resolved.sessionType === 'side_query') sideQueryCount += 1;
+      else subagentCount += 1;
+      const d = cr.rollup;
+      if (d) {
+        calls += d.totalCalls || 0;
+        tokens += (d.totalInputTokens || 0) + (d.totalCacheReadTokens || 0) + (d.totalOutputTokens || 0);
+        costUsd += d.estimatedCostUsd || 0;
+        compactions += d.compactionCount || 0;
+      }
+    }
+    allTimeCombinedById.set(rec.id, {
+      derivedCounts: {
+        subagent: subagentCount,
+        workflow: workflowCount,
+        side_query: sideQueryCount,
+        total: subagentCount + workflowCount + sideQueryCount
+      },
+      combinedCalls: calls,
+      combinedTokens: tokens,
+      combinedCostUsd: Number(costUsd.toFixed(4)),
+      combinedCompactions: compactions
+    });
   }
 
   const records = Array.from(recordMap.values()).sort((a, b) => (b.lastTs || 0) - (a.lastTs || 0));
@@ -2266,6 +2681,7 @@ function finalizeMasterIndex(recordMap) {
     records,
     recordMap,
     childrenByParent,
+    allTimeCombinedById,
     heatmap: {
       daily: dailyList,
       hourlyMatrix: roundedHourly,
@@ -2294,7 +2710,13 @@ function summaryChanged(prev, next) {
 }
 
 export function getMasterIndex() {
-  if (masterIndexCache && !masterNeedsFullRebuild && !summariesDirty && dirtySessionIds.size === 0) {
+  if (
+    masterIndexCache &&
+    !masterNeedsFullRebuild &&
+    !summariesDirty &&
+    !brainHierarchyDirty &&
+    dirtySessionIds.size === 0
+  ) {
     return masterIndexCache;
   }
 
@@ -2304,6 +2726,7 @@ export function getMasterIndex() {
     const recordMap = masterIndexCache.recordMap;
 
     if (summariesDirty) {
+      const prevConvParents = cachedConvParentsMap;
       const summaries = loadAllSummaries();
       const nextSummaryMap = new Map();
       for (const s of summaries) nextSummaryMap.set(s.conversation_id, s);
@@ -2326,15 +2749,28 @@ export function getMasterIndex() {
       for (const id of allIdSet) {
         const nextSum = nextSummaryMap.get(id);
         const existingRec = recordMap.get(id);
+        const cpParentChanged = (prevConvParents.get(id) || '') !== (cachedConvParentsMap.get(id) || '');
         if (!existingRec) {
           dirtySessionIds.add(id);
-        } else if (summaryChanged(existingRec.summary, nextSum) && !dirtySessionIds.has(id)) {
+        } else if ((summaryChanged(existingRec.summary, nextSum) || cpParentChanged) && !dirtySessionIds.has(id)) {
+          if (cpParentChanged) sessionInfoCache.delete(id);
           recordMap.set(id, buildMasterRecord(id, nextSum, existingRec.rollup));
         }
       }
 
       cachedSummaryMap = nextSummaryMap;
       summariesDirty = false;
+    }
+
+    const linkChangedIds = refreshBrainHierarchyMaps(Array.from(recordMap.keys()));
+    if (linkChangedIds && linkChangedIds.size > 0) {
+      for (const cid of linkChangedIds) {
+        if (!dirtySessionIds.has(cid) && recordMap.has(cid)) {
+          sessionInfoCache.delete(cid);
+          const existingRec = recordMap.get(cid);
+          recordMap.set(cid, buildMasterRecord(cid, existingRec.summary, existingRec.rollup));
+        }
+      }
     }
 
     for (const id of dirtySessionIds) {
@@ -2369,6 +2805,8 @@ export function getMasterIndex() {
   const allIds = Array.from(new Set([...summaryMap.keys(), ...dbFiles]));
   const allIdSet = new Set(allIds);
 
+  refreshBrainHierarchyMaps(allIds);
+
   ensureRollupDiskCacheLoaded();
   for (const cachedId of Array.from(rollupCache.keys())) {
     if (!allIdSet.has(cachedId)) {
@@ -2398,8 +2836,10 @@ export function getMasterIndex() {
   return finalizeMasterIndex(recordMap);
 }
 
-function buildActiveSnapshot(r, childrenByParent) {
+function buildActiveSnapshot(r, master) {
   const s = r.rollup;
+  const comb = master.allTimeCombinedById?.get(r.id) || null;
+  const ownTok = (s.totalInputTokens || 0) + (s.totalCacheReadTokens || 0) + (s.totalOutputTokens || 0);
   return {
     conversation_id: r.id,
     title: r.resolved.title,
@@ -2417,7 +2857,11 @@ function buildActiveSnapshot(r, childrenByParent) {
     cacheSavingsUsd: s.cacheSavingsUsd,
     streamTps: s.streamTps,
     avgTtftSec: s.avgTtftSec,
-    childCount: (childrenByParent.get(r.id) || []).length,
+    childCount: comb ? comb.derivedCounts.total : (master.childrenByParent.get(r.id) || []).length,
+    derivedCounts: comb ? comb.derivedCounts : { subagent: 0, workflow: 0, side_query: 0, total: 0 },
+    combinedCalls: comb ? comb.combinedCalls : s.totalCalls,
+    combinedTokens: comb ? comb.combinedTokens : ownTok,
+    combinedCostUsd: comb ? comb.combinedCostUsd : s.estimatedCostUsd,
     workspaceKey: r.workspaces?.primaryKey || '',
     workspaceLabel: r.workspaces?.primaryLabel || ''
   };
@@ -2490,7 +2934,7 @@ export function computeWindowStats(
   const modelTokens = {};
   const modelSpeedAccMap = {};
   const globalSpeedAcc = createSpeedAcc();
-  const typeCounts = { main: 0, subagent: 0, side_query: 0 };
+  const typeCounts = { main: 0, subagent: 0, workflow: 0, side_query: 0 };
   const workspaceMap = new Map();
 
   let totalCalls = 0;
@@ -2507,6 +2951,48 @@ export function computeWindowStats(
   let windowMaxTs = null;
 
   const sessionList = [];
+  const sessionById = new Map();
+
+  const createZeroWindowSessionItem = (rec) => {
+    const d = rec.rollup;
+    const childIds = master.childrenByParent.get(rec.id) || [];
+    const ws = rec.workspaces || { uris: [], keys: [], labels: [], primaryKey: '', primaryLabel: '' };
+    return {
+      conversation_id: rec.id,
+      title: rec.resolved.title,
+      sessionType: rec.resolved.sessionType,
+      agentName: rec.resolved.agentName,
+      parentId: rec.resolved.parentId,
+      childCount: childIds.length,
+      workspaceKey: ws.primaryKey,
+      workspaceLabel: ws.primaryLabel,
+      workspaceUris: ws.uris,
+      preview: rec.summary?.preview || '',
+      step_count: rec.summary?.step_count || 0,
+      last_modified_time: rec.lastModifiedIso,
+      calls: 0,
+      latestModel: d?.latestModel || 'unknown',
+      modelsUsed: [],
+      modelCounts: {},
+      totalInputTokens: 0,
+      totalCacheReadTokens: 0,
+      totalOutputTokens: 0,
+      totalThinkingTokens: 0,
+      totalResponseTokens: 0,
+      currentContextTokens: d?.currentContextTokens || 0,
+      peakContextTokens: d?.peakContextTokens || 0,
+      compactionCount: d?.compactionCount || 0,
+      windowCompactionCount: 0,
+      cacheAnomalyCount: 0,
+      cacheAnomalyWastedUsd: 0,
+      estimatedCostUsd: 0,
+      cacheSavingsUsd: 0,
+      avgTtftSec: null,
+      streamTps: null,
+      e2eTps: null,
+      thinkingSharePct: 0
+    };
+  };
 
   for (const rec of master.records) {
     const d = rec.rollup;
@@ -2517,40 +3003,9 @@ export function computeWindowStats(
     if (!d || d.generationCount === 0) {
       if (inBounds(rec.lastTs) && matchesWorkspace) {
         typeCounts[rec.resolved.sessionType] = (typeCounts[rec.resolved.sessionType] || 0) + 1;
-        sessionList.push({
-          conversation_id: rec.id,
-          title: rec.resolved.title,
-          sessionType: rec.resolved.sessionType,
-          agentName: rec.resolved.agentName,
-          parentId: rec.resolved.parentId,
-          childCount: childIds.length,
-          workspaceKey: ws.primaryKey,
-          workspaceLabel: ws.primaryLabel,
-          workspaceUris: ws.uris,
-          preview: rec.summary?.preview || '',
-          step_count: rec.summary?.step_count || 0,
-          last_modified_time: rec.lastModifiedIso,
-          calls: 0,
-          latestModel: 'unknown',
-          modelsUsed: [],
-          modelCounts: {},
-          totalInputTokens: 0,
-          totalCacheReadTokens: 0,
-          totalOutputTokens: 0,
-          totalThinkingTokens: 0,
-          totalResponseTokens: 0,
-          currentContextTokens: 0,
-          peakContextTokens: 0,
-          compactionCount: 0,
-          cacheAnomalyCount: 0,
-          cacheAnomalyWastedUsd: 0,
-          estimatedCostUsd: 0,
-          cacheSavingsUsd: 0,
-          avgTtftSec: null,
-          streamTps: null,
-          e2eTps: null,
-          thinkingSharePct: 0
-        });
+        const zeroItem = createZeroWindowSessionItem(rec);
+        sessionList.push(zeroItem);
+        sessionById.set(rec.id, zeroItem);
       }
       continue;
     }
@@ -2682,7 +3137,7 @@ export function computeWindowStats(
 
     const sSpeed = finalizeSpeedAcc(sessSpeedAcc);
 
-    sessionList.push({
+    const item = {
       conversation_id: rec.id,
       title: rec.resolved.title,
       sessionType: rec.resolved.sessionType,
@@ -2707,6 +3162,7 @@ export function computeWindowStats(
       currentContextTokens: d.currentContextTokens,
       peakContextTokens: d.peakContextTokens,
       compactionCount: d.compactionCount,
+      windowCompactionCount: cpCount,
       cacheAnomalyCount: sCacheAnom,
       cacheAnomalyWastedUsd: Number(sCacheAnomWasted.toFixed(4)),
       estimatedCostUsd: Number(sCost.toFixed(4)),
@@ -2715,7 +3171,135 @@ export function computeWindowStats(
       streamTps: sSpeed.streamTps,
       e2eTps: sSpeed.e2eTps,
       thinkingSharePct: sSpeed.thinkingSharePct
-    });
+    };
+    sessionList.push(item);
+    sessionById.set(rec.id, item);
+  }
+
+  // Ensure ancestor main sessions exist in sessionList when any of their derived children were active in this window
+  for (const item of [...sessionList]) {
+    let curParentId = item.parentId;
+    const seen = new Set([item.conversation_id]);
+    for (let depth = 0; depth < 8 && curParentId && !seen.has(curParentId); depth++) {
+      seen.add(curParentId);
+      if (!sessionById.has(curParentId)) {
+        const pRec = master.recordMap.get(curParentId);
+        if (!pRec) break;
+        const pWs = pRec.workspaces || { keys: [] };
+        const pMatchesWs = !filterWsSet || pWs.keys.some(k => filterWsSet.has(k));
+        if (pMatchesWs) {
+          const pItem = createZeroWindowSessionItem(pRec);
+          typeCounts[pRec.resolved.sessionType] = (typeCounts[pRec.resolved.sessionType] || 0) + 1;
+          sessionList.push(pItem);
+          sessionById.set(curParentId, pItem);
+        }
+        curParentId = pRec.resolved.parentId;
+      } else {
+        break;
+      }
+    }
+  }
+
+  // Second pass: attach recursive window-scoped derived rollup (subagent + workflow + side_query) to every parent session
+  for (const s of sessionList) {
+    const ownTokens = s.totalInputTokens + s.totalCacheReadTokens + s.totalOutputTokens;
+    const allDescIds = master.childrenByParent.has(s.conversation_id)
+      ? collectDescendantIds(s.conversation_id, master.childrenByParent)
+      : [];
+
+    if (allDescIds.length === 0) {
+      s.childCount = 0;
+      s.derivedCounts = { subagent: 0, workflow: 0, side_query: 0, total: 0 };
+      s.combinedCalls = s.calls;
+      s.combinedInputTokens = s.totalInputTokens;
+      s.combinedCacheReadTokens = s.totalCacheReadTokens;
+      s.combinedOutputTokens = s.totalOutputTokens;
+      s.combinedTokens = ownTokens;
+      s.combinedCostUsd = s.estimatedCostUsd;
+      s.combinedCacheSavingsUsd = s.cacheSavingsUsd;
+      s.combinedCompactions = s.compactionCount;
+      s.derivedSessions = [];
+      continue;
+    }
+
+    let cCalls = s.calls;
+    let cIn = s.totalInputTokens;
+    let cCache = s.totalCacheReadTokens;
+    let cOut = s.totalOutputTokens;
+    let cCost = s.estimatedCostUsd;
+    let cSave = s.cacheSavingsUsd;
+    let cComp = s.compactionCount;
+    let latestMs = new Date(s.last_modified_time || 0).getTime() || 0;
+    let subCnt = 0;
+    let wfCnt = 0;
+    let sideCnt = 0;
+    const mergedModelSet = new Set(s.modelsUsed || []);
+    const derivedList = [];
+
+    for (const cid of allDescIds) {
+      const childWin = sessionById.get(cid);
+      if (!childWin) continue;
+      if (childWin.sessionType === 'workflow') wfCnt += 1;
+      else if (childWin.sessionType === 'side_query') sideCnt += 1;
+      else subCnt += 1;
+
+      const childTok = childWin.totalInputTokens + childWin.totalCacheReadTokens + childWin.totalOutputTokens;
+      cCalls += childWin.calls;
+      cIn += childWin.totalInputTokens;
+      cCache += childWin.totalCacheReadTokens;
+      cOut += childWin.totalOutputTokens;
+      cCost += childWin.estimatedCostUsd;
+      cSave += childWin.cacheSavingsUsd;
+      cComp += childWin.compactionCount;
+      const cMs = new Date(childWin.last_modified_time || 0).getTime() || 0;
+      if (cMs > latestMs) latestMs = cMs;
+      for (const m of childWin.modelsUsed || []) mergedModelSet.add(m);
+
+      derivedList.push({
+        conversation_id: childWin.conversation_id,
+        title: childWin.title,
+        sessionType: childWin.sessionType,
+        agentName: childWin.agentName,
+        parentId: childWin.parentId,
+        latestModel: childWin.latestModel,
+        modelsUsed: childWin.modelsUsed,
+        calls: childWin.calls,
+        totalTokens: childTok,
+        currentContextTokens: childWin.currentContextTokens,
+        compactionCount: childWin.compactionCount,
+        cacheAnomalyCount: childWin.cacheAnomalyCount || 0,
+        estimatedCostUsd: childWin.estimatedCostUsd,
+        streamTps: childWin.streamTps,
+        avgTtftSec: childWin.avgTtftSec,
+        last_modified_time: childWin.last_modified_time
+      });
+    }
+
+    derivedList.sort(
+      (a, b) => new Date(b.last_modified_time || 0).getTime() - new Date(a.last_modified_time || 0).getTime()
+    );
+
+    const activeDerivedTotal = subCnt + wfCnt + sideCnt;
+    if (latestMs > 0 && latestMs > (new Date(s.last_modified_time || 0).getTime() || 0)) {
+      s.last_modified_time = new Date(latestMs).toISOString();
+    }
+    s.childCount = activeDerivedTotal;
+    s.derivedCounts = {
+      subagent: subCnt,
+      workflow: wfCnt,
+      side_query: sideCnt,
+      total: activeDerivedTotal
+    };
+    s.combinedModelsUsed = Array.from(mergedModelSet);
+    s.combinedCalls = cCalls;
+    s.combinedInputTokens = cIn;
+    s.combinedCacheReadTokens = cCache;
+    s.combinedOutputTokens = cOut;
+    s.combinedTokens = cIn + cCache + cOut;
+    s.combinedCostUsd = Number(cCost.toFixed(4));
+    s.combinedCacheSavingsUsd = Number(cSave.toFixed(4));
+    s.combinedCompactions = cComp;
+    s.derivedSessions = derivedList;
   }
 
   sessionList.sort((a, b) => new Date(b.last_modified_time || 0).getTime() - new Date(a.last_modified_time || 0).getTime());
@@ -2736,12 +3320,12 @@ export function computeWindowStats(
   const activeSessions = master.records
     .filter(r => r.rollup && r.rollup.totalCalls > 0 && r.resolved.sessionType === 'main')
     .slice(0, 8)
-    .map(r => buildActiveSnapshot(r, master.childrenByParent));
+    .map(r => buildActiveSnapshot(r, master));
 
   if (focusConversationId && !activeSessions.some(s => s.conversation_id === focusConversationId)) {
     const focusRec = master.recordMap.get(focusConversationId);
     if (focusRec && focusRec.rollup && focusRec.rollup.totalCalls > 0) {
-      activeSessions.unshift(buildActiveSnapshot(focusRec, master.childrenByParent));
+      activeSessions.unshift(buildActiveSnapshot(focusRec, master));
     }
   }
 
@@ -2956,7 +3540,7 @@ function collectDescendantIds(rootId, childrenByParent) {
 
 /**
  * Resolve full session detail (supports exact ID or unambiguous prefix match).
- * Includes parent reference, recursive descendant subagents, and combined totals.
+ * Includes parent reference, recursive descendant sessions (subagents, run_workflow, side_query), and combined totals.
  */
 export function getSessionAuditDetail(sessionIdOrPrefix, { includeTurns = true } = {}) {
   const rawQuery = String(sessionIdOrPrefix || '').trim();
@@ -2966,9 +3550,7 @@ export function getSessionAuditDetail(sessionIdOrPrefix, { includeTurns = true }
   let resolvedId = rawQuery;
   if (!master.recordMap.has(resolvedId)) {
     const matches = master.records.filter(r => r.id.startsWith(rawQuery));
-    if (matches.length === 1) {
-      resolvedId = matches[0].id;
-    } else if (matches.length > 1) {
+    if (matches.length >= 1) {
       resolvedId = matches[0].id;
     }
   }
@@ -2977,7 +3559,7 @@ export function getSessionAuditDetail(sessionIdOrPrefix, { includeTurns = true }
   if (!detail) return null;
 
   const rec = master.recordMap.get(resolvedId);
-  const resolved = rec ? rec.resolved : resolveSessionInfo(resolvedId, null);
+  const resolved = rec ? rec.resolved : resolveSessionInfo(resolvedId, null, detail);
   const directChildIds = master.childrenByParent.get(resolvedId) || [];
   const allDescendantIds = collectDescendantIds(resolvedId, master.childrenByParent);
 
@@ -2985,10 +3567,18 @@ export function getSessionAuditDetail(sessionIdOrPrefix, { includeTurns = true }
     const cr = master.recordMap.get(cid);
     if (!cr) return null;
     const d = cr.rollup || cr.detail;
+    const sType = cr.resolved.sessionType;
+    const defaultAgent =
+      sType === 'workflow'
+        ? cr.resolved.agentName || 'workflow'
+        : sType === 'side_query'
+          ? '侧边对话'
+          : cr.resolved.agentName || 'subagent';
     return {
       conversation_id: cr.id,
       title: cr.resolved.title,
-      agentName: cr.resolved.agentName || 'subagent',
+      sessionType: sType,
+      agentName: defaultAgent,
       parentId: cr.resolved.parentId || resolvedId,
       latestModel: d?.latestModel || 'unknown',
       modelsUsed: d ? (d.modelsUsed || Object.keys(d.modelCounts || {})) : [],
@@ -3017,9 +3607,21 @@ export function getSessionAuditDetail(sessionIdOrPrefix, { includeTurns = true }
     .filter(Boolean)
     .sort((a, b) => (a.firstTimestampMs || 0) - (b.firstTimestampMs || 0));
 
+  let subagentCount = 0;
+  let workflowCount = 0;
+  let sideQueryCount = 0;
+  for (const sub of descendantSessions) {
+    if (sub.sessionType === 'workflow') workflowCount += 1;
+    else if (sub.sessionType === 'side_query') sideQueryCount += 1;
+    else subagentCount += 1;
+  }
+
   const combined = {
     sessionCount: 1 + descendantSessions.length,
-    subagentCount: descendantSessions.length,
+    derivedCount: descendantSessions.length,
+    subagentCount,
+    workflowCount,
+    sideQueryCount,
     totalCalls: detail.totalCalls,
     totalInputTokens: detail.totalInputTokens,
     totalCacheReadTokens: detail.totalCacheReadTokens,
@@ -3063,15 +3665,30 @@ export function getSessionAuditDetail(sessionIdOrPrefix, { includeTurns = true }
   const transcriptAttr = parseTranscriptStepAttribution(resolvedId);
   const toolTraces = readToolTraces(resolvedId);
   const cpSteps = detail.checkpoints.map(c => c.stepIndex);
+  const sortedEvents = transcriptAttr
+    ? Array.from(transcriptAttr.eventsByStep.entries()).sort((a, b) => a[0] - b[0])
+    : [];
+  const sortedTraces = toolTraces.length > 0
+    ? [...toolTraces].filter(t => typeof t.stepIdx === 'number').sort((a, b) => a.stepIdx - b.stepIdx)
+    : [];
+  let evCursor = 0;
+  let trCursor = 0;
+  let cpCursor = 0;
   const enrichedGenerations = [];
 
   for (let i = 0; i < detail.generations.length; i++) {
     const g = detail.generations[i];
     const prev = i > 0 ? detail.generations[i - 1] : null;
     const prevStep = prev ? prev.stepIndex : -1;
-    const hadCompactionBetween = prev
-      ? cpSteps.some(cpStep => cpStep > prevStep && cpStep < g.stepIndex)
-      : false;
+
+    let hadCompactionBetween = false;
+    if (prev && cpSteps.length > 0) {
+      while (cpCursor < cpSteps.length && cpSteps[cpCursor] <= prevStep) cpCursor++;
+      if (cpCursor < cpSteps.length && cpSteps[cpCursor] < g.stepIndex) {
+        hadCompactionBetween = true;
+      }
+    }
+
     const deltaContextTokens = prev && !hadCompactionBetween
       ? g.contextTokens - prev.contextTokens
       : 0;
@@ -3094,42 +3711,81 @@ export function getSessionAuditDetail(sessionIdOrPrefix, { includeTurns = true }
           });
         }
       }
-      for (const [evStep, ev] of transcriptAttr.eventsByStep.entries()) {
-        if (evStep > prevStep && evStep < g.stepIndex) {
-          growthSources.push({
-            stepIndex: ev.stepIndex,
-            toolName: ev.toolName,
-            target: ev.target,
-            bytes: ev.bytes || 0,
-            error: ''
-          });
-        }
+      while (evCursor < sortedEvents.length && sortedEvents[evCursor][0] <= prevStep) {
+        evCursor++;
       }
-      growthSources.sort((a, b) => (b.bytes || 0) - (a.bytes || 0));
+      let scanIdx = evCursor;
+      while (scanIdx < sortedEvents.length && sortedEvents[scanIdx][0] < g.stepIndex) {
+        const ev = sortedEvents[scanIdx][1];
+        growthSources.push({
+          stepIndex: ev.stepIndex,
+          toolName: ev.toolName,
+          target: ev.target,
+          bytes: ev.bytes || 0,
+          error: ''
+        });
+        scanIdx++;
+      }
+      if (growthSources.length > 1) {
+        growthSources.sort((a, b) => (b.bytes || 0) - (a.bytes || 0));
+      }
     }
 
     // Fallback to PostToolUse hook traces when transcript.jsonl is unavailable
-    if (growthSources.length === 0 && toolTraces.length > 0) {
-      for (const t of toolTraces) {
-        if (typeof t.stepIdx === 'number' && t.stepIdx > prevStep && t.stepIdx < g.stepIndex) {
-          growthSources.push({
-            stepIndex: t.stepIdx,
-            toolName: t.toolName || 'tool',
-            target: t.target || '',
-            bytes: 0,
-            error: t.error || ''
-          });
-        }
+    if (growthSources.length === 0 && sortedTraces.length > 0) {
+      while (trCursor < sortedTraces.length && sortedTraces[trCursor].stepIdx <= prevStep) {
+        trCursor++;
+      }
+      let tIdx = trCursor;
+      while (tIdx < sortedTraces.length && sortedTraces[tIdx].stepIdx < g.stepIndex) {
+        const t = sortedTraces[tIdx];
+        growthSources.push({
+          stepIndex: t.stepIdx,
+          toolName: t.toolName || 'tool',
+          target: t.target || '',
+          bytes: 0,
+          error: t.error || ''
+        });
+        tIdx++;
       }
     }
 
-    enrichedGenerations.push({
-      ...g,
+    const rawMeta = g.metadata || {};
+    const compactMeta = {};
+    if (rawMeta.model_enum) compactMeta.model_enum = rawMeta.model_enum;
+    if (rawMeta.used_claude) compactMeta.used_claude = rawMeta.used_claude;
+    if (rawMeta.request_id) compactMeta.request_id = rawMeta.request_id;
+
+    const bloatSlice = growthSources.length > 0 ? growthSources.slice(0, 8) : undefined;
+    const calledSlice = calledTools.length > 0 ? calledTools.slice(0, 8) : undefined;
+
+    const turnOut = {
+      idx: g.idx,
+      stepIndex: g.stepIndex,
+      timestampMs: g.timestampMs,
+      model: g.model,
+      inputTokens: g.inputTokens,
+      cacheReadTokens: g.cacheReadTokens,
+      contextTokens: g.contextTokens,
+      outputTokens: g.outputTokens,
+      thinkingTokens: g.thinkingTokens,
+      responseTokens: g.responseTokens,
+      costUsd: g.costUsd,
+      cacheSavingsUsd: g.cacheSavingsUsd,
+      ttftSec: g.ttftSec,
+      streamSec: g.streamSec,
+      totalSec: g.totalSec,
+      streamTps: g.streamTps,
+      e2eTps: g.e2eTps,
       deltaContextTokens,
-      isPostCompaction: hadCompactionBetween,
-      bloatTools: growthSources.slice(0, 8),
-      calledTools: calledTools.slice(0, 8)
-    });
+      metadata: compactMeta
+    };
+    if (hadCompactionBetween) turnOut.isPostCompaction = true;
+    if (g.cacheAnomaly) turnOut.cacheAnomaly = g.cacheAnomaly;
+    if (bloatSlice) turnOut.bloatTools = bloatSlice;
+    if (calledSlice) turnOut.calledTools = calledSlice;
+
+    enrichedGenerations.push(turnOut);
   }
 
   const heavySteps = enrichedGenerations
@@ -3143,8 +3799,8 @@ export function getSessionAuditDetail(sessionIdOrPrefix, { includeTurns = true }
       deltaContextTokens: g.deltaContextTokens,
       contextTokens: g.contextTokens,
       costUsd: g.costUsd,
-      tools: g.bloatTools,
-      calledTools: g.calledTools
+      tools: g.bloatTools || [],
+      calledTools: g.calledTools || []
     }));
 
   const { generations: _rawGens, ...detailWithoutTurns } = detail;
@@ -3156,8 +3812,15 @@ export function getSessionAuditDetail(sessionIdOrPrefix, { includeTurns = true }
     agentName: resolved.agentName,
     parentId: resolved.parentId,
     parentSession,
-    childSessions,
+    childSessions: descendantSessions,
+    directChildSessions: childSessions,
     descendantSessions,
+    derivedCounts: {
+      subagent: subagentCount,
+      workflow: workflowCount,
+      side_query: sideQueryCount,
+      total: descendantSessions.length
+    },
     combinedTotals: combined,
     workspaceKey: rec?.workspaces?.primaryKey || '',
     workspaceLabel: rec?.workspaces?.primaryLabel || '',
@@ -3240,11 +3903,10 @@ export function getDailyReportData({ date = null, weekly = false } = {}) {
   const isMonday = now.getDay() === 1;
   const useWeekly = Boolean(weekly) || (!date && isMonday);
 
-  if (useWeekly && !date) {
-    const stats = computeWindowStats('7d', null);
-    const { sessions, ...overview } = stats;
-    const topSessions = sessions
+  const mapTopMain = (sessions) =>
+    sessions
       .filter(s => s.sessionType === 'main')
+      .sort((a, b) => (b.combinedCostUsd ?? b.estimatedCostUsd) - (a.combinedCostUsd ?? a.estimatedCostUsd))
       .slice(0, 10)
       .map(s => ({
         conversation_id: s.conversation_id,
@@ -3254,12 +3916,20 @@ export function getDailyReportData({ date = null, weekly = false } = {}) {
         totalTokens: s.totalInputTokens + s.totalCacheReadTokens + s.totalOutputTokens,
         estimatedCostUsd: s.estimatedCostUsd,
         compactionCount: s.compactionCount,
-        childCount: s.childCount
+        childCount: s.childCount,
+        derivedCounts: s.derivedCounts,
+        combinedCalls: s.combinedCalls,
+        combinedTokens: s.combinedTokens,
+        combinedCostUsd: s.combinedCostUsd
       }));
+
+  if (useWeekly && !date) {
+    const stats = computeWindowStats('7d', null);
+    const { sessions, ...overview } = stats;
     return {
       reportType: 'weekly',
       ...overview,
-      topSessions
+      topSessions: mapTopMain(sessions)
     };
   }
 
@@ -3271,24 +3941,11 @@ export function getDailyReportData({ date = null, weekly = false } = {}) {
 
   const stats = computeWindowStats('date', targetDate);
   const { sessions, ...overview } = stats;
-  const topSessions = sessions
-    .filter(s => s.sessionType === 'main')
-    .slice(0, 10)
-    .map(s => ({
-      conversation_id: s.conversation_id,
-      title: s.title,
-      latestModel: s.latestModel,
-      calls: s.calls,
-      totalTokens: s.totalInputTokens + s.totalCacheReadTokens + s.totalOutputTokens,
-      estimatedCostUsd: s.estimatedCostUsd,
-      compactionCount: s.compactionCount,
-      childCount: s.childCount
-    }));
 
   return {
     reportType: 'daily',
     targetDate,
     ...overview,
-    topSessions
+    topSessions: mapTopMain(sessions)
   };
 }

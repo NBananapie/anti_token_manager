@@ -25,6 +25,61 @@ _MODEL_CHANGE_RE = re.compile(
     r"<USER_SETTINGS_CHANGE>\s*The user changed setting `Model Selection`\s+from\s+[^\n]+?\s+to\s+([^\n]+?)\.(?:\s+No need|\s*</USER_SETTINGS_CHANGE>|\s*$)"
 )
 
+_WORKFLOW_AGENT_LOG_RE = re.compile(
+    r"\[agent:([^\]]+)\]\s*([^:\r\n]*?):\s*\w+\s*\(([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\)",
+    re.IGNORECASE,
+)
+
+
+def parse_parent_reference_blob(blob: bytes | None) -> tuple[str, int]:
+    """Extract (parent_cascade_id, fork_step_index) from parent_references protobuf row."""
+    if not blob:
+        return "", -1
+    parent_cascade_id = ""
+    fork_step_index = -1
+    try:
+        for fn, wt, val in parse_proto(blob):
+            if fn == 2 and wt == 0:
+                fork_step_index = _to_signed64(val)
+            elif fn == 6 and wt == 2 and isinstance(val, (bytes, bytearray)):
+                parent_cascade_id = val.decode("utf-8", errors="ignore").strip()
+    except Exception:
+        return "", -1
+    return parent_cascade_id, fork_step_index
+
+
+def load_conversation_fork_info(
+    conv_id: str, base_dirs: list[str] | str | None = None
+) -> tuple[str, int]:
+    """Return (fork_parent_id, fork_step_index) if conv_id is a forked /btw side conversation."""
+    if not base_dirs:
+        dirs = [DEFAULT_BASE_DIR]
+    elif isinstance(base_dirs, str):
+        dirs = [base_dirs]
+    else:
+        dirs = list(base_dirs)
+
+    for bdir in dirs:
+        db_path = os.path.join(bdir, "conversations", f"{conv_id}.db")
+        if not os.path.exists(db_path):
+            continue
+        try:
+            conn = sqlite3.connect(db_path)
+            cur = conn.cursor()
+            fork_parent = ""
+            fork_step = -1
+            for (blob,) in cur.execute("SELECT data FROM parent_references ORDER BY idx ASC"):
+                pid, fstep = parse_parent_reference_blob(blob)
+                if pid and pid != conv_id:
+                    fork_parent = pid
+                    if fstep > fork_step:
+                        fork_step = fstep
+            conn.close()
+            return fork_parent, fork_step
+        except Exception:
+            pass
+    return "", -1
+
 
 def parse_datetime(dt_str: str | None) -> datetime | None:
     """Parse ISO datetime string and convert to UTC+8."""
@@ -267,6 +322,19 @@ def load_conversation_db_step_details(
             conn = sqlite3.connect(db_path)
             cur = conn.cursor()
 
+            fork_parent_id = ""
+            fork_step_index = -1
+            try:
+                for (pr_blob,) in cur.execute("SELECT data FROM parent_references ORDER BY idx ASC"):
+                    pid, fstep = parse_parent_reference_blob(pr_blob)
+                    if pid and pid != conv_id:
+                        fork_parent_id = pid
+                        if fstep > fork_step_index:
+                            fork_step_index = fstep
+            except Exception:
+                pass
+            has_fork_cutoff = bool(fork_parent_id and fork_step_index >= 0)
+
             # 1. Map bot_id -> parsed gen_metadata details
             bot_to_gen: dict[str, dict[str, Any]] = {}
             fallback_gen_model: str | None = None
@@ -292,6 +360,8 @@ def load_conversation_db_step_details(
             )
             for idx, st_code, meta in cur.fetchall():
                 if not meta:
+                    continue
+                if has_fork_cutoff and idx <= fork_step_index:
                     continue
                 inp, cache, out = 0, 0, 0
                 thinking, response = 0, 0
@@ -419,17 +489,79 @@ class TranscriptScanner:
         self.conv_meta: dict[str, dict[str, Any]] = {}
         self.db_step_detail_cache: dict[str, dict[int, dict[str, Any]]] = {}
         self.db_step_cache: dict[str, dict[int, tuple[int, int, int, str | None]]] = {}
+        self.fork_info_cache: dict[str, tuple[str, int]] = {}
         self.load_metadata()
 
+    def _get_fork_info(self, conv_id: str) -> tuple[str, int]:
+        if conv_id not in self.fork_info_cache:
+            self.fork_info_cache[conv_id] = load_conversation_fork_info(conv_id, self.base_dirs)
+        return self.fork_info_cache[conv_id]
+
     def load_metadata(self) -> None:
-        """Read conversation metadata from conversation_summaries.db."""
+        """Read conversation metadata from conversation_summaries.db, conversation_parents, and brain workflow/subagent logs."""
+        cp_parents: dict[str, str] = {}
+        wf_links: dict[str, dict[str, str]] = {}
+        sa_links: dict[str, dict[str, str]] = {}
+
         for bdir in self.base_dirs:
+            brain_dir = os.path.join(bdir, "brain")
+            if os.path.exists(brain_dir):
+                try:
+                    for pid in os.listdir(brain_dir):
+                        sys_dir = os.path.join(brain_dir, pid, ".system_generated")
+                        tasks_dir = os.path.join(sys_dir, "tasks")
+                        if os.path.isdir(tasks_dir):
+                            for tf in os.listdir(tasks_dir):
+                                if not tf.endswith(".log"):
+                                    continue
+                                try:
+                                    with open(os.path.join(tasks_dir, tf), "r", encoding="utf-8", errors="ignore") as lfp:
+                                        content = lfp.read()
+                                    if "[agent:" not in content:
+                                        continue
+                                    for m in _WORKFLOW_AGENT_LOG_RE.finditer(content):
+                                        cid = m.group(3)
+                                        if cid and cid != pid:
+                                            wf_links[cid] = {
+                                                "parent_id": pid,
+                                                "agent_name": m.group(1).strip() or "workflow",
+                                                "label": m.group(2).strip(),
+                                            }
+                                except Exception:
+                                    pass
+                        sa_dir = os.path.join(sys_dir, "subagents")
+                        if os.path.isdir(sa_dir):
+                            for sf in os.listdir(sa_dir):
+                                if not sf.endswith(".json"):
+                                    continue
+                                try:
+                                    with open(os.path.join(sa_dir, sf), "r", encoding="utf-8", errors="ignore") as sfp:
+                                        sdata = json.load(sfp)
+                                    cid = str(sdata.get("conversationId") or sf[:-5]).strip()
+                                    if cid and cid != pid:
+                                        desc = sdata.get("subagentDescriptor") or {}
+                                        sa_links[cid] = {
+                                            "parent_id": pid,
+                                            "agent_name": str(desc.get("typeName") or "subagent").strip(),
+                                            "role": str(desc.get("role") or "").strip(),
+                                        }
+                                except Exception:
+                                    pass
+                except Exception:
+                    pass
+
             db_path = os.path.join(bdir, "conversation_summaries.db")
             if not os.path.exists(db_path):
                 continue
             try:
                 conn = sqlite3.connect(db_path)
                 cur = conn.cursor()
+                try:
+                    for c_id, p_id in cur.execute("SELECT conversation_id, parent_id FROM conversation_parents"):
+                        if c_id and p_id and c_id != p_id:
+                            cp_parents[c_id] = p_id
+                except Exception:
+                    pass
                 cur.execute(
                     """
                     SELECT conversation_id, title, preview, parent_conversation_id,
@@ -454,13 +586,39 @@ class TranscriptScanner:
                     ws_clean = "outside-workspace"
                     if wuris:
                         ws_clean = os.path.basename(wuris.strip("[]\"'").split(",")[-1]) or "outside-workspace"
+
+                    wf = wf_links.get(cid)
+                    sa = sa_links.get(cid)
+                    cp_pid = cp_parents.get(cid, "")
+                    eff_parent = (parent_id or "") or (wf["parent_id"] if wf else "") or (sa["parent_id"] if sa else "") or cp_pid
+                    if eff_parent == cid:
+                        eff_parent = ""
+
+                    if wf:
+                        eff_agent = f"workflow:{wf['agent_name']}"
+                        eff_title = title or (f"[Workflow · {wf['agent_name']}] {wf['label']}" if wf["label"] else "(Workflow Agent)")
+                        is_derived = True
+                    elif agent_name or sa:
+                        raw_ag = agent_name or (sa["agent_name"] if sa else "subagent")
+                        eff_agent = raw_ag
+                        eff_title = title or (f"[Subagent · {raw_ag}] {sa['role']}" if (sa and sa["role"]) else "(Subagent Session)")
+                        is_derived = True
+                    elif cp_pid:
+                        eff_agent = "side_query"
+                        eff_title = title or "(Side Query)"
+                        is_derived = True
+                    else:
+                        eff_agent = "main"
+                        eff_title = title or "(Untitled Session)"
+                        is_derived = bool(eff_parent) or (depth > 0)
+
                     self.conv_meta[cid] = {
-                        "title": title or "(Untitled Session)",
+                        "title": eff_title,
                         "preview": prev or "",
-                        "parent_id": parent_id or "",
-                        "is_subagent": bool(parent_id) or (depth > 0) or bool(agent_name),
+                        "parent_id": eff_parent,
+                        "is_subagent": is_derived,
                         "depth": depth,
-                        "agent_name": agent_name or "main",
+                        "agent_name": eff_agent,
                         "killed": bool(killed),
                         "project_id": proj_id or "outside-of-project",
                         "workspace": ws_clean,
@@ -469,6 +627,67 @@ class TranscriptScanner:
                 conn.close()
             except Exception:
                 pass
+
+        # Backfill workflow, subagent, and conversation_parents entries absent from conversation_summaries
+        for cid, wf in wf_links.items():
+            if cid not in self.conv_meta:
+                self.conv_meta[cid] = {
+                    "title": f"[Workflow · {wf['agent_name']}] {wf['label']}" if wf["label"] else f"Workflow ({cid[:8]})",
+                    "preview": "",
+                    "parent_id": wf["parent_id"],
+                    "is_subagent": True,
+                    "depth": 1,
+                    "agent_name": f"workflow:{wf['agent_name']}",
+                    "killed": False,
+                    "project_id": "outside-of-project",
+                    "workspace": "outside-workspace",
+                    "in_db": False,
+                }
+        for cid, sa in sa_links.items():
+            if cid not in self.conv_meta:
+                self.conv_meta[cid] = {
+                    "title": f"[Subagent · {sa['agent_name']}] {sa['role']}" if sa["role"] else f"Subagent ({cid[:8]})",
+                    "preview": "",
+                    "parent_id": sa["parent_id"],
+                    "is_subagent": True,
+                    "depth": 1,
+                    "agent_name": sa["agent_name"],
+                    "killed": False,
+                    "project_id": "outside-of-project",
+                    "workspace": "outside-workspace",
+                    "in_db": False,
+                }
+        for cid, pid in cp_parents.items():
+            if cid not in self.conv_meta:
+                self.conv_meta[cid] = {
+                    "title": f"Side Query ({cid[:8]})",
+                    "preview": "",
+                    "parent_id": pid,
+                    "is_subagent": True,
+                    "depth": 1,
+                    "agent_name": "side_query",
+                    "killed": False,
+                    "project_id": "outside-of-project",
+                    "workspace": "outside-workspace",
+                    "in_db": False,
+                }
+
+        # Inherit parent workspace when child has outside-workspace
+        for meta in self.conv_meta.values():
+            if meta["workspace"] == "outside-workspace" and meta["parent_id"]:
+                cur_pid = meta["parent_id"]
+                seen: set[str] = set()
+                for _ in range(8):
+                    if not cur_pid or cur_pid in seen:
+                        break
+                    seen.add(cur_pid)
+                    pmeta = self.conv_meta.get(cur_pid)
+                    if not pmeta:
+                        break
+                    if pmeta["workspace"] != "outside-workspace":
+                        meta["workspace"] = pmeta["workspace"]
+                        break
+                    cur_pid = pmeta["parent_id"]
 
     def _get_db_step_details(self, conv_id: str) -> dict[int, dict[str, Any]]:
         if conv_id not in self.db_step_detail_cache:
@@ -537,21 +756,33 @@ class TranscriptScanner:
                     if latest_mtime > 0.0 and latest_mtime < min_mtime:
                         continue
 
-                meta = self.conv_meta.get(
-                    entry,
-                    {
-                        "title": "(Untitled Session)",
+                fork_parent_id, fork_step_index = self._get_fork_info(entry) if has_db else ("", -1)
+                has_fork_cutoff = bool(fork_parent_id and fork_step_index >= 0)
+
+                base_meta = self.conv_meta.get(entry)
+                if base_meta:
+                    meta = dict(base_meta)
+                    if fork_parent_id and not meta.get("parent_id"):
+                        meta["parent_id"] = fork_parent_id
+                        meta["is_subagent"] = True
+                        if meta.get("agent_name") == "main":
+                            meta["agent_name"] = "side_query"
+                else:
+                    parent_ws = "outside-workspace"
+                    if fork_parent_id and fork_parent_id in self.conv_meta:
+                        parent_ws = self.conv_meta[fork_parent_id].get("workspace", "outside-workspace")
+                    meta = {
+                        "title": f"Side Query ({entry[:8]})" if fork_parent_id else "(Untitled Session)",
                         "preview": "",
-                        "parent_id": "",
-                        "is_subagent": False,
-                        "depth": 0,
-                        "agent_name": "main",
+                        "parent_id": fork_parent_id,
+                        "is_subagent": bool(fork_parent_id),
+                        "depth": 1 if fork_parent_id else 0,
+                        "agent_name": "side_query" if fork_parent_id else "main",
                         "killed": False,
                         "project_id": "outside-of-project",
-                        "workspace": "outside-workspace",
+                        "workspace": parent_ws,
                         "in_db": False,
-                    },
-                )
+                    }
 
                 # Load authoritative SQLite step models, token split, timestamps & checkpoints
                 db_step_details = self._get_db_step_details(entry)
@@ -591,6 +822,8 @@ class TranscriptScanner:
 
                             dt = parse_datetime(s.get("created_at"))
                             st_index = s.get("step_index", 0)
+                            if has_fork_cutoff and isinstance(st_index, int) and st_index <= fork_step_index:
+                                continue
                             inp = int(s.get("input_tokens", 0) or 0)
                             cache = int(s.get("cache_read_tokens", 0) or 0)
                             out = int(s.get("output_tokens", 0) or 0)

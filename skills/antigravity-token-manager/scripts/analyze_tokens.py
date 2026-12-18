@@ -261,8 +261,25 @@ def run_session_analysis(
     if not target_conv or not target_id:
         return {"error": f"Session with ID '{session_id}' not found."}
 
-    # Find all subagents whose parent_id is target_id
-    subagent_convs = [c for c in convs if c.get("parent_id") == target_id]
+    # Recursively find all derived descendants (subagents, run_workflow agents, /btw side conversations)
+    children_by_parent: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for c in convs:
+        pid = c.get("parent_id")
+        if pid and pid != c["conv_id"]:
+            children_by_parent[pid].append(c)
+
+    subagent_convs: list[dict[str, Any]] = []
+    visited_ids: set[str] = {target_id}
+    queue: list[dict[str, Any]] = list(children_by_parent.get(target_id, []))
+    while queue:
+        cur_c = queue.pop(0)
+        cid = cur_c["conv_id"]
+        if cid in visited_ids:
+            continue
+        visited_ids.add(cid)
+        subagent_convs.append(cur_c)
+        queue.extend(children_by_parent.get(cid, []))
+
     all_related_ids = set([target_id] + [c["conv_id"] for c in subagent_convs])
     related_steps = [s for s in steps if s["conv_id"] in all_related_ids]
 

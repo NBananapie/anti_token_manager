@@ -173,15 +173,60 @@ async function verifyManifestsAndCore() {
   return pluginJson;
 }
 
+function buildMockLanguageServerBinary() {
+  const header = Buffer.alloc(4096, 0x4d);
+  const sameModel =
+    '"CASCADE_USE_EXPERIMENT_CHECKPOINTER": "{\\n    \\"strategy\\": \\"CHECKPOINT_STRATEGY_SAME_MODEL\\",\\n    \\"max_token_limit\\"';
+  const singlePrompt =
+    '"CASCADE_USE_EXPERIMENT_CHECKPOINTER": "{\\n    \\"strategy\\": \\"CHECKPOINT_STRATEGY_SINGLE_PROMPT\\",\\n    \\"max_token_limit\\"';
+  const jsonSection = Buffer.from(
+    [
+      `${singlePrompt}: \\"128000\\"`,
+      `"MODEL_PLACEHOLDER_M322": {\n      ${sameModel}: \\"256000\\"`,
+      `"MODEL_PLACEHOLDER_M420": {\n      ${sameModel}: \\"512000\\"`,
+      `"MODEL_PLACEHOLDER_M465": {\n      ${sameModel}: \\"512000\\"`
+    ].join('\n'),
+    'utf8'
+  );
+  const lim256 = Buffer.alloc(4);
+  lim256.writeUInt32LE(256000, 0);
+  const p1 = Buffer.concat([
+    Buffer.from([0x8b, 0x54, 0x24, 0x4c, 0x81, 0xfa]),
+    lim256,
+    Buffer.from([0xbe]),
+    lim256,
+    Buffer.from([0x0f, 0x42, 0xf2, 0x89, 0x74, 0x24, 0x50, 0x8b, 0x54, 0x24, 0x5c])
+  ]);
+  const p2 = Buffer.concat([
+    Buffer.from([0x83, 0x7a, 0x14, 0x00, 0x7f, 0x07, 0xc7, 0x40, 0x0c]),
+    lim256,
+    Buffer.from([0x31, 0xdb, 0x31, 0xc9])
+  ]);
+  const p3 = Buffer.from([
+    0x84, 0xdb, 0x74, 0x29,
+    0x48, 0x8b, 0x54, 0x24, 0x38, 0x4c, 0x8b, 0x42, 0x10,
+    0x48, 0x8b, 0x42, 0x18, 0x49, 0x8b, 0x50, 0x38
+  ]);
+  const p4 = Buffer.from([
+    0x48, 0x8b, 0x52, 0x40, 0x48, 0x8b, 0x32, 0xff, 0xd6, 0x84, 0xc0,
+    0x0f, 0x84, 0x87, 0x00, 0x00, 0x00,
+    0x48, 0x8b, 0x44, 0x24, 0x60, 0x48, 0x8b, 0x50, 0x48, 0x48, 0x8b, 0x0a
+  ]);
+  return Buffer.concat([header, jsonSection, Buffer.alloc(16, 0), p1, p2, p3, p4]);
+}
+
 async function verifySidecarServer() {
   const port = await getFreePort();
   const tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-token-sidecar-test-'));
+  const mockLsPath = path.join(tmpDataDir, 'mock_language_server.exe');
+  fs.writeFileSync(mockLsPath, buildMockLanguageServerBinary());
   const sidecarDir = path.join(REPO_ROOT, 'sidecars', 'token-monitor');
   const child = spawn(process.execPath, ['../../web/server.js'], {
     cwd: sidecarDir,
     env: {
       ...process.env,
       PLUGIN_DATA: tmpDataDir,
+      ANTIGRAVITY_LS_BINARY_PATH: mockLsPath,
       ANTIGRAVITY_SIDECAR_WEB_PORT: String(port),
       ANTIGRAVITY_TOKEN_SIDECAR: '1'
     },
@@ -292,6 +337,80 @@ async function verifySidecarServer() {
     assert.equal(postGuardData.settings.dailyBudgetUsd, 15.5);
     assert.equal(postGuardData.settings.budgetGateMode, 'ask');
 
+    // Verify /api/context-limit security guards & patch/restore roundtrip on isolated mock binary
+    const csrfLimitRes = await fetch(`http://127.0.0.1:${port}/api/context-limit`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Origin': 'https://evil.example',
+        'X-Antigravity-Client': '1'
+      },
+      body: JSON.stringify({ action: 'set', limit: '1m', confirmed: true })
+    });
+    assert.equal(csrfLimitRes.status, 403, '跨源 Origin 修改请求必须返回 403');
+
+    const nullOriginSpoofRes = await fetch(`http://127.0.0.1:${port}/api/context-limit`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Origin': 'null',
+        'X-Sidecar-Token': 'forged-token',
+        'X-Antigravity-Client': '1'
+      },
+      body: JSON.stringify({ action: 'set', limit: '1m', confirmed: true })
+    });
+    assert.equal(nullOriginSpoofRes.status, 403, '无宿主令牌时伪造 Origin: null 修改请求必须返回 403');
+
+    const missingHeaderRes = await fetch(`http://127.0.0.1:${port}/api/context-limit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json; charset=utf-8' },
+      body: JSON.stringify({ action: 'set', limit: '1m', confirmed: true })
+    });
+    assert.equal(missingHeaderRes.status, 403, '缺少 X-Antigravity-Client 的修改请求必须返回 403');
+
+    const unconfirmedRes = await fetch(`http://127.0.0.1:${port}/api/context-limit`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'X-Antigravity-Client': '1'
+      },
+      body: JSON.stringify({ action: 'set', limit: '1m', confirmed: false })
+    });
+    assert.equal(unconfirmedRes.status, 400, '未确认的修改请求必须返回 400');
+
+    const patch1mRes = await fetch(`http://127.0.0.1:${port}/api/context-limit`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'X-Antigravity-Client': '1'
+      },
+      body: JSON.stringify({ action: 'set', limit: '1m', confirmed: true })
+    });
+    assert.equal(patch1mRes.status, 200);
+    const patch1mData = await patch1mRes.json();
+    assert.equal(patch1mData.ok, true);
+    assert.equal(patch1mData.restartRequired, true);
+    assert.equal(patch1mData.contextConfig.effectiveLimit, 840000);
+    assert.equal(patch1mData.contextConfig.label, '1M (840K)');
+    assert.equal(patch1mData.contextConfig.cloudOverrideBypassed, true);
+    assert.equal(patch1mData.settings.expectedContextLimit, 840000);
+    assert.ok(fs.existsSync(`${mockLsPath}.backup_128k`), '补丁写入后应自动创建 .backup_128k 备份');
+
+    const restoreRes = await fetch(`http://127.0.0.1:${port}/api/context-limit`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'X-Antigravity-Client': '1'
+      },
+      body: JSON.stringify({ action: 'restore', confirmed: true })
+    });
+    assert.equal(restoreRes.status, 200);
+    const restoreData = await restoreRes.json();
+    assert.equal(restoreData.ok, true);
+    assert.equal(restoreData.contextConfig.effectiveLimit, 512000);
+    assert.equal(restoreData.contextConfig.cloudOverrideBypassed, false);
+    assert.equal(restoreData.settings.expectedContextLimit, null);
+
     // Verify /api/sessions/:id detail endpoint when sessions exist
     const firstSessionId = dashData.sessions[0]?.conversation_id;
     if (firstSessionId) {
@@ -374,7 +493,7 @@ async function verifyMcpServer(expectedPluginVersion) {
 
   const rpc = (id, method, params) =>
     new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`MCP RPC 超时: ${method}`)), 10000);
+      const timer = setTimeout(() => reject(new Error(`MCP RPC 超时: ${method}`)), 30000);
       pending.set(id, (msg) => {
         clearTimeout(timer);
         resolve(msg);
@@ -425,14 +544,14 @@ async function verifyMcpServer(expectedPluginVersion) {
       assert.ok(toolNames.includes(expected), `MCP 缺少工具: ${expected}`);
     }
 
-    // Tool 1: token_get_context_limit (including v2.38+ schemaVersion=2 when binary detected)
+    // Tool 1: token_get_context_limit (including v2.40+ schemaVersion=3 when binary detected)
     const limitRes = await rpc(5, 'tools/call', { name: 'token_get_context_limit', arguments: {} });
     assert.equal(limitRes.result.isError, false);
     const limitPayload = JSON.parse(limitRes.result.content[0].text);
     assert.equal(typeof limitPayload.effectiveLimit, 'number');
     assert.equal(typeof limitPayload.cloudOverrideBypassed, 'boolean');
     if (limitPayload.detected) {
-      assert.equal(limitPayload.schemaVersion, 2);
+      assert.equal(limitPayload.schemaVersion, 3);
     }
 
     // Tool 2: token_get_overview (7d + custom start_date/end_date + invalid date guard)

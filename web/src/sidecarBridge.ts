@@ -94,10 +94,19 @@ function normalizeApiPath(apiPath: string): string {
 
 export function apiFetch(apiPath: string, init?: RequestInit): Promise<Response> {
   const url = normalizeApiPath(apiPath);
-  if (typeof window !== 'undefined' && typeof window.sidecar?.fetch === 'function') {
-    return window.sidecar.fetch(url, init);
+  let nextInit = init;
+  const method = (init?.method || 'GET').toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD') {
+    const headers = new Headers(init?.headers || {});
+    if (!headers.has('X-Antigravity-Client')) {
+      headers.set('X-Antigravity-Client', '1');
+    }
+    nextInit = { ...init, headers };
   }
-  return fetch(url, init);
+  if (typeof window !== 'undefined' && typeof window.sidecar?.fetch === 'function') {
+    return window.sidecar.fetch(url, nextInit);
+  }
+  return fetch(url, nextInit);
 }
 
 export function createApiEventSource(apiPath: string): EventSource {
